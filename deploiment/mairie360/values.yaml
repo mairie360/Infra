@@ -1,5 +1,0 @@
-database:
-  env:
-    POSTGRES_USER: "postgres"
-    POSTGRES_PASSWORD: "changeme"
-    POSTGRES_DB: "postgres"
