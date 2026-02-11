@@ -1,0 +1,9 @@
+mairie360-stack:
+  database:
+    resources:
+      requests:
+        memory: "1Gi" # Plus costaud pour la prod
+    persistence:
+      size: "10Gi"
+  image:
+    pullSecretData: "REDACTED-REVOKED-SECRET"

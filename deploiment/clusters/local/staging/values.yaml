@@ -1,0 +1,10 @@
+mairie360-stack:
+  database:
+    resources:
+      requests:
+        memory: "512Mi" # Plus petit pour le dev
+        cpu: "500m"
+    persistence:
+      size: "2Gi"
+  image:
+    pullSecretData: "REDACTED-REVOKED-SECRET"
