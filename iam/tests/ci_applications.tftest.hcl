@@ -106,6 +106,16 @@ run "apply_key_manages_machines_without_delete" {
     error_message = "The apply key creates and updates machines and their IPs."
   }
 
+  # A server type change stops then starts the server: the Apply of the dev
+  # machine to DEV1-M failed with "insufficient permissions: stop servers".
+  assert {
+    condition = alltrue([
+      for s in ["InstancesServerStop", "InstancesServerStart"] :
+      contains(one(scaleway_iam_policy.ci["ci-terraform-apply"].rule).permission_set_names, s)
+    ])
+    error_message = "The apply key stops and starts machines to change their type."
+  }
+
   assert {
     condition = alltrue([
       for s in one(scaleway_iam_policy.ci["ci-terraform-apply"].rule).permission_set_names :

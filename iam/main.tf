@@ -42,6 +42,10 @@ locals {
         "InstancesServerList",
         "InstancesServerCreate",
         "InstancesServerWrite",
+        # A server type change (tier up/down) stops the server, updates it, then
+        # starts it again: the first Apply of DEV1-M failed with "stop servers".
+        "InstancesServerStop",
+        "InstancesServerStart",
         "InstancesIpRead",
         "InstancesIpCreate",
         "InstancesIpWrite",
