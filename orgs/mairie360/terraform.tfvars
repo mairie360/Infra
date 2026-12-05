@@ -1,7 +1,10 @@
 project_id = "716a44bd-7d6f-4940-87ca-711e62799cd0"
 
 instances = {
-  dev     = { machine = { tier = "small" } }
+  # 4 GB trial (shared vCPU): does dev run on a quarter of the price? Type
+  # changed in place, root volume unchanged. The way back is the small tier,
+  # or PLAY2-MICRO while POP2-2C-8G is scarce.
+  dev     = { machine = { type = "DEV1-M", root_volume_size_gb = 30 } }
   staging = { machine = { tier = "small" } }
   prod    = { machine = { tier = "small" } }
 }
