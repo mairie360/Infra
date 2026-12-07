@@ -4,8 +4,11 @@ instances = {
   # 4 GB trial (shared vCPU): does dev run on a quarter of the price? Type
   # changed in place, root volume unchanged. The way back is the small tier,
   # or PLAY2-MICRO while POP2-2C-8G is scarce.
-  dev     = { machine = { type = "DEV1-M", root_volume_size_gb = 30 } }
-  staging = { machine = { tier = "small" } }
+  dev = { machine = { type = "DEV1-M", root_volume_size_gb = 30 } }
+  # Same 4 GB trial as dev, one environment at a time: staging first, prod
+  # once staging is checked. The way back is the small tier (POP2-2C-8G is
+  # scarce: PLAY2-MICRO otherwise).
+  staging = { machine = { type = "DEV1-M", root_volume_size_gb = 30 } }
   prod    = { machine = { tier = "small" } }
 }
 
