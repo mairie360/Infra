@@ -1,5 +1,5 @@
-# MAIR-1360: dev runs the 4 GB trial machine on the same volume; staging and
-# prod keep the small tier.
+# MAIR-1360: dev, then staging, run the 4 GB trial machine on the same volume;
+# prod keeps the small tier until staging is checked.
 variables {
   imported_machines    = {}
   import_alert_manager = false
@@ -34,7 +34,16 @@ run "dev_on_dev1_m" {
     error_message = "dev runs on DEV1-M (4 GB trial) and keeps its 30 GB root volume (a volume can only grow)."
   }
   assert {
-    condition     = var.instances["staging"].machine.tier == "small" && var.instances["prod"].machine.tier == "small"
-    error_message = "staging and prod keep the small tier."
+    condition     = var.instances["prod"].machine.tier == "small"
+    error_message = "prod keeps the small tier until staging is checked on DEV1-M."
+  }
+}
+
+run "staging_on_dev1_m" {
+  command = plan
+
+  assert {
+    condition     = var.instances["staging"].machine.type == "DEV1-M" && var.instances["staging"].machine.root_volume_size_gb == 30
+    error_message = "staging runs on DEV1-M (4 GB trial) and keeps its 30 GB root volume (a volume can only grow)."
   }
 }
