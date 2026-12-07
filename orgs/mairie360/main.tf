@@ -10,6 +10,8 @@ module "instance" {
   env_name   = each.key
   project_id = var.project_id
   machine    = each.value.machine
+
+  front_origins = each.value.front_origins
 }
 
 # MAIR-637: the group's Argo CD machine (mairie360/ansible group <org>_argocd).

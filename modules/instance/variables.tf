@@ -81,3 +81,14 @@ variable "cockpit_retention_days" {
   })
   default = {}
 }
+
+variable "front_origins" {
+  description = "Origins (https://<host>) of the fronts allowed to send files to the e-learning bucket through presigned PUT URLs (its CORS rule). Empty = no CORS rule."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for origin in var.front_origins : can(regex("^https://[a-z0-9.-]+$", origin))])
+    error_message = "A front origin is https://<host>, without a path, a port or a trailing slash."
+  }
+}
