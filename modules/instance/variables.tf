@@ -54,12 +54,23 @@ variable "machine" {
 }
 
 variable "public_ports" {
-  description = "Ports of the instance machine open to the Internet: the fronts (80, 443) and SSH while mairie360/ansible keeps it public (wireguard_close_public_ssh false). k3s (6443) only goes through the WireGuard tunnel."
+  description = "Ports of the instance machine open to the Internet: the fronts (80, 443). SSH goes through the WireGuard tunnel of the group (mairie360/ansible), k3s (6443) too."
   type = object({
     tcp = list(number)
     udp = optional(list(number), [])
   })
-  default = { tcp = [22, 80, 443] }
+  default = { tcp = [80, 443] }
+
+  validation {
+    condition     = !contains(var.public_ports.tcp, 22)
+    error_message = "SSH (22) is never public on an instance: it goes through the WireGuard tunnel (ssh_cidrs for a rebuild)."
+  }
+}
+
+variable "ssh_cidrs" {
+  description = "Ranges allowed on SSH while the machine is rebuilt without its tunnel (modules/machine ssh_cidrs). Empty otherwise."
+  type        = list(string)
+  default     = []
 }
 
 variable "backup_lock_days" {

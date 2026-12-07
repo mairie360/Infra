@@ -74,7 +74,7 @@ run "the_fronts_are_public_k3s_is_not" {
   command = plan
 
   assert {
-    condition     = toset(var.public_ports.tcp) == toset([22, 80, 443])
-    error_message = "An instance opens SSH and the fronts (80, 443); 6443 only through WireGuard."
+    condition     = toset(var.public_ports.tcp) == toset([80, 443])
+    error_message = "An instance opens the fronts (80, 443); SSH and 6443 only through WireGuard."
   }
 }
