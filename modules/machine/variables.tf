@@ -65,3 +65,14 @@ variable "public_ports" {
     error_message = "6443 (k3s API, cluster-admin) is only reachable through the WireGuard tunnel, never public."
   }
 }
+
+variable "ssh_cidrs" {
+  description = "Address ranges allowed on SSH (22/TCP) besides public_ports. Empty on the machines reached through the WireGuard tunnel; set to an operator's /32 only while it rebuilds a machine that has no tunnel yet."
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for c in var.ssh_cidrs : can(cidrhost(c, 0)) && !contains(["0.0.0.0/0", "::/0"], c)])
+    error_message = "ssh_cidrs are address ranges, never the whole Internet (0.0.0.0/0, ::/0): use public_ports for a public SSH."
+  }
+}

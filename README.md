@@ -90,14 +90,24 @@ default security, e-mail goes through the Resend API). The ports are the ones
 
 | Machine | Open |
 | --- | --- |
-| instance | TCP 22, 80, 443 |
-| Argo CD (WireGuard hub) | TCP 22, UDP 51820 |
+| instance | TCP 80, 443 |
+| Argo CD (WireGuard hub) | UDP 51820 |
 | n8n | TCP 22, 80, 443 |
 
 k3s (6443) is never public: the module refuses it, Argo CD reaches it through
-the tunnel. When ansible closes public SSH (`wireguard_close_public_ssh`), drop
-22 from the instances here too. Attaching a group is done in place, without a
-restart; apply it on dev first and check SSH, the sites and the tunnel.
+the tunnel. **SSH (22) is not public either on the hub and the instances**: the
+team reaches the hub through its WireGuard tunnel (each member is a peer of the
+hub, `wireguard_admin_peers` of `mairie360/ansible`) and the instances through
+the hub (`ssh -J`). `modules/instance` refuses 22 in `public_ports`. To rebuild a
+machine that has no tunnel yet, set `ssh_bootstrap_cidrs` to the operator's
+address (`["<ip>/32"]`, never `0.0.0.0/0`: refused), apply, run the ansible
+phases 1 and 1b, then empty it and apply again. The n8n machine has no
+WireGuard and keeps a public SSH.
+
+Apply in this order, or the team is locked out: ansible first (admin peers on
+the hub, every member checks `ssh` over the tunnel), then this change. Attaching
+a group is done in place, without a restart; apply it on dev first and check SSH
+through the tunnel, the sites and Argo CD.
 
 ### DNS
 

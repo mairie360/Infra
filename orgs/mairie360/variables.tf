@@ -90,3 +90,9 @@ variable "import_alert_manager" {
   type        = bool
   default     = false
 }
+
+variable "ssh_bootstrap_cidrs" {
+  description = "Ranges allowed on SSH (22) of the Argo CD and instance machines, besides the WireGuard tunnel. Empty: SSH only goes through the tunnel (mairie360/ansible). Set an operator's /32 only while it rebuilds a machine that has no tunnel yet, then empty it again."
+  type        = list(string)
+  default     = []
+}

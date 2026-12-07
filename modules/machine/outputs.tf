@@ -32,3 +32,8 @@ output "security_group_rules" {
   description = "Open inbound rules as <protocol>/<port>, empty without a group."
   value       = var.public_ports == null ? [] : [for r in scaleway_instance_security_group.this[0].inbound_rule : "${r.protocol}/${r.port == null ? 0 : r.port}"]
 }
+
+output "security_group_rule_ranges" {
+  description = "Open inbound rules as <protocol>/<port> from <range>, empty without a group."
+  value       = var.public_ports == null ? [] : [for r in scaleway_instance_security_group.this[0].inbound_rule : "${r.protocol}/${r.port == null ? 0 : r.port} from ${r.ip_range == null ? "any" : r.ip_range}"]
+}

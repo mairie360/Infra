@@ -44,12 +44,12 @@ run "machines_get_their_public_ports" {
 
   assert {
     condition     = contains([for r in module.argocd.security_group_rules : r], "UDP/51820") && !contains([for r in module.argocd.security_group_rules : r], "TCP/443")
-    error_message = "The Argo CD machine opens SSH and WireGuard, no web port."
+    error_message = "The Argo CD machine opens WireGuard, no web port."
   }
 
   assert {
-    condition     = toset(module.instance["prod"].machine_security_group_rules) == toset(["TCP/22", "TCP/80", "TCP/443", "ICMP/0"])
-    error_message = "An instance opens SSH and the fronts only."
+    condition     = toset(module.instance["prod"].machine_security_group_rules) == toset(["TCP/80", "TCP/443", "ICMP/0"])
+    error_message = "An instance opens the fronts only (SSH through WireGuard, MAIR-1297)."
   }
 }
 
