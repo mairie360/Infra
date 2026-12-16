@@ -120,6 +120,12 @@ variable "import_alert_manager" {
   default     = false
 }
 
+variable "ssh_bootstrap_cidrs" {
+  description = "Ranges allowed on SSH (22) of the Argo CD and instance machines, besides the WireGuard tunnel. Empty: SSH only goes through the tunnel (mairie360/ansible). Set an operator's /32 only while it rebuilds a machine that has no tunnel yet, then empty it again."
+  type        = list(string)
+  default     = []
+}
+
 variable "resend_receiving_mx" {
   description = "MX target of the Resend receiving inbox on mairie360.fr (spoofed e-mail test of the external attack campaigns), as shown by Resend. null = no inbox."
   type        = string

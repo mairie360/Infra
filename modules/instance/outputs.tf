@@ -47,3 +47,8 @@ output "machine_security_group_rules" {
   description = "Inbound rules open on the instance machine, as <protocol>/<port>."
   value       = module.machine.security_group_rules
 }
+
+output "machine_security_group_rule_ranges" {
+  description = "Inbound rules open on the instance machine, as <protocol>/<port> from <range>."
+  value       = module.machine.security_group_rule_ranges
+}

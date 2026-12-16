@@ -76,4 +76,5 @@ module "machine" {
   project_id          = var.project_id
   tags                = [var.org_id, var.env_name]
   public_ports        = var.public_ports
+  ssh_cidrs           = var.ssh_cidrs
 }

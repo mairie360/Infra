@@ -10,6 +10,7 @@ module "instance" {
   env_name   = each.key
   project_id = var.project_id
   machine    = each.value.machine
+  ssh_cidrs  = var.ssh_bootstrap_cidrs
 }
 
 # MAIR-637: the group's Argo CD machine (mairie360/ansible group <org>_argocd).
@@ -21,8 +22,10 @@ module "argocd" {
   root_volume_size_gb = var.argocd_machine.root_volume_size_gb
   project_id          = var.project_id
   tags                = [var.org_id, "argocd"]
-  # SSH, and the WireGuard server every instance of the group connects to.
-  public_ports = { tcp = [22], udp = [51820] }
+  # The WireGuard server every instance and every team member connects to.
+  # SSH goes through that tunnel only (mairie360/ansible).
+  public_ports = { tcp = [], udp = [51820] }
+  ssh_cidrs    = var.ssh_bootstrap_cidrs
 }
 
 # The machine running n8n, made in the console before this repository and adopted
