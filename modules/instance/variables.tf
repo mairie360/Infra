@@ -62,7 +62,7 @@ variable "public_ports" {
   default = { tcp = [80, 443] }
 
   validation {
-    condition     = !contains(var.public_ports.tcp, 22)
+    condition     = var.public_ports == null ? true : !contains(var.public_ports.tcp, 22)
     error_message = "SSH (22) is never public on an instance: it goes through the WireGuard tunnel (ssh_cidrs for a rebuild)."
   }
 }

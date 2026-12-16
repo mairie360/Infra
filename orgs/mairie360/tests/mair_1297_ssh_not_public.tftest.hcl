@@ -4,6 +4,7 @@
 variables {
   imported_machines    = {}
   import_alert_manager = false
+  ssh_bootstrap_cidrs  = []
 }
 
 mock_provider "scaleway" {

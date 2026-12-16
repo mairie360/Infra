@@ -7,6 +7,7 @@ variables {
   extra_records        = {}
   machine_records      = {}
   resend_receiving_mx  = null
+  ssh_bootstrap_cidrs  = []
   imported_machines    = {}
   import_alert_manager = false
 }

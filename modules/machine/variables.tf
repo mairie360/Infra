@@ -72,7 +72,7 @@ variable "ssh_cidrs" {
   default     = []
 
   validation {
-    condition     = alltrue([for c in var.ssh_cidrs : can(cidrhost(c, 0)) && !contains(["0.0.0.0/0", "::/0"], c)])
-    error_message = "ssh_cidrs are address ranges, never the whole Internet (0.0.0.0/0, ::/0): use public_ports for a public SSH."
+    condition     = alltrue([for c in var.ssh_cidrs : can(cidrhost(c, 0)) && !endswith(c, "/0")])
+    error_message = "ssh_cidrs are address ranges, never the whole Internet (any /0 prefix, 0.0.0.0/0, ::/0, 0::/0): use public_ports for a public SSH."
   }
 }
