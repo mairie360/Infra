@@ -2,6 +2,12 @@
 # machine, the n8n machine n8n.<zone>; nothing while the zone is elsewhere.
 # Provider mocked; a mocked provider cannot import (tests/test_imports.py).
 variables {
+  # The public names are tested in mair_1187_dns_mail.tftest.hcl: none here.
+  dns_zone             = null
+  extra_records        = {}
+  machine_records      = {}
+  resend_receiving_mx  = null
+  ssh_bootstrap_cidrs  = []
   imported_machines    = {}
   import_alert_manager = false
 }
@@ -44,12 +50,12 @@ run "machines_get_their_public_ports" {
 
   assert {
     condition     = contains([for r in module.argocd.security_group_rules : r], "UDP/51820") && !contains([for r in module.argocd.security_group_rules : r], "TCP/443")
-    error_message = "The Argo CD machine opens SSH and WireGuard, no web port."
+    error_message = "The Argo CD machine opens WireGuard, no web port."
   }
 
   assert {
-    condition     = toset(module.instance["prod"].machine_security_group_rules) == toset(["TCP/22", "TCP/80", "TCP/443", "ICMP/0"])
-    error_message = "An instance opens SSH and the fronts only."
+    condition     = toset(module.instance["prod"].machine_security_group_rules) == toset(["TCP/80", "TCP/443", "ICMP/0"])
+    error_message = "An instance opens the fronts only (SSH through WireGuard, MAIR-1297)."
   }
 }
 

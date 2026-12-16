@@ -70,6 +70,17 @@ resource "scaleway_instance_security_group" "this" {
     }
   }
 
+  # SSH from the listed ranges only (rebuild without a tunnel yet).
+  dynamic "inbound_rule" {
+    for_each = toset(var.ssh_cidrs)
+    content {
+      action   = "accept"
+      protocol = "TCP"
+      port     = 22
+      ip_range = inbound_rule.value
+    }
+  }
+
   # Path MTU discovery and ping.
   inbound_rule {
     action   = "accept"
