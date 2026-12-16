@@ -11,6 +11,8 @@ module "instance" {
   project_id = var.project_id
   machine    = each.value.machine
   ssh_cidrs  = var.ssh_bootstrap_cidrs
+
+  front_origins = each.value.front_origins
 }
 
 # MAIR-637: the group's Argo CD machine (mairie360/ansible group <org>_argocd).

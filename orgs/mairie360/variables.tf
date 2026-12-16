@@ -10,7 +10,7 @@ variable "project_id" {
 }
 
 variable "instances" {
-  description = "Instances of the group (key = env_name of the Ansible inventory) and their machine: a tier (small, medium, large, modules/instance) or an explicit type and volume size."
+  description = "Instances of the group (key = env_name of the Ansible inventory) and their machine: a tier (small, medium, large, modules/instance) or an explicit type and volume size; front_origins, the fronts allowed to PUT files to its e-learning bucket."
   type = map(object({
     machine = object({
       tier                = optional(string)
@@ -18,6 +18,7 @@ variable "instances" {
       root_volume_size_gb = optional(number)
       name                = optional(string)
     })
+    front_origins = optional(list(string), [])
   }))
 }
 
