@@ -44,8 +44,8 @@ run "vault_of_dev_staging_prod" {
   }
 
   assert {
-    condition     = length(output.instances["staging"].vault_secret_ids) == 7
-    error_message = "Each instance has its seven vault secrets."
+    condition     = length(output.instances["staging"].vault_secret_ids) == 9
+    error_message = "Each instance has its nine vault secrets (MAIR-1274: the two keys of the templates bucket)."
   }
 }
 
