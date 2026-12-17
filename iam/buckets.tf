@@ -46,7 +46,35 @@ locals {
     backup = ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
     # elearning-api: presigned GET today, uploads and deletes next.
     elearning = ["s3:ListBucket", "s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+    # mairie360-api reads the bundle of document templates and writes nothing
+    # (MAIR-1274): only the publication key below writes the bucket.
+    templates = ["s3:ListBucket", "s3:GetObject"]
   }
+
+  # IAM permission sets of each bucket application, under the bucket policy.
+  # The templates key of the API gets read sets only, so even a missing bucket
+  # policy would not let it write.
+  read_permission_sets = ["ObjectStorageBucketsRead", "ObjectStorageObjectsRead"]
+  permission_sets = {
+    backup    = concat(local.read_permission_sets, ["ObjectStorageObjectsWrite", "ObjectStorageObjectsDelete"])
+    elearning = concat(local.read_permission_sets, ["ObjectStorageObjectsWrite", "ObjectStorageObjectsDelete"])
+    templates = local.read_permission_sets
+  }
+
+  # MAIR-1274: the key the CI of mairie360/Templates publishes with, one per
+  # templates bucket (so the staging key cannot write prod). It reads and
+  # writes the objects of its bucket, never deletes one: a publication adds a
+  # version of the bundle (versioned bucket), a rollback publishes an older
+  # release again.
+  templates_publishers = {
+    for env, n in module.naming : "${env}/templates-publish" => {
+      env     = env
+      purpose = "templates-publish"
+      name    = n.buckets.templates
+      secret  = "${n.vault_path}/${n.templates_publish_key_secret}"
+    }
+  }
+  publisher_actions = ["s3:ListBucket", "s3:GetObject", "s3:PutObject"]
 
   # Bucket configuration Terraform reads (plan) and writes (apply). No object
   # action: the CI never reads a backup or an attachment.
@@ -97,13 +125,38 @@ resource "scaleway_iam_policy" "bucket" {
   tags           = [var.org_id, "bucket-key", "managed-by=terraform"]
 
   rule {
-    project_ids = [var.project_id]
-    permission_set_names = [
-      "ObjectStorageBucketsRead",
-      "ObjectStorageObjectsRead",
-      "ObjectStorageObjectsWrite",
-      "ObjectStorageObjectsDelete",
-    ]
+    project_ids          = [var.project_id]
+    permission_set_names = local.permission_sets[each.value.purpose]
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "scaleway_iam_application" "templates_publisher" {
+  for_each = local.templates_publishers
+
+  name        = "${each.value.name}-publish"
+  description = "Publication key of ${each.value.name} (CI of mairie360/Templates, bucket policy). Key in the vault: ${each.value.secret}."
+  tags        = [var.org_id, "bucket-key", "templates-publish", "managed-by=terraform"]
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "scaleway_iam_policy" "templates_publisher" {
+  for_each = local.templates_publishers
+
+  name           = "${each.value.name}-publish"
+  description    = "Object rights of ${each.value.name}-publish; the bucket policies limit them to ${each.value.name}, without delete."
+  application_id = scaleway_iam_application.templates_publisher[each.key].id
+  tags           = [var.org_id, "bucket-key", "templates-publish", "managed-by=terraform"]
+
+  rule {
+    project_ids          = [var.project_id]
+    permission_set_names = concat(local.read_permission_sets, ["ObjectStorageObjectsWrite"])
   }
 
   lifecycle {
@@ -129,6 +182,16 @@ resource "scaleway_object_bucket_policy" "instance" {
           Action    = local.object_actions[each.value.purpose]
           Resource  = [each.value.name, "${each.value.name}/*"]
         },
+      ],
+      # The templates bucket also takes the publication key of its env.
+      each.value.purpose != "templates" ? [] : [{
+        Sid       = "publisher-objects"
+        Effect    = "Allow"
+        Principal = { SCW = "application_id:${scaleway_iam_application.templates_publisher["${each.value.env}/templates-publish"].id}" }
+        Action    = local.publisher_actions
+        Resource  = [each.value.name, "${each.value.name}/*"]
+      }],
+      [
         {
           Sid       = "ci-plan-configuration"
           Effect    = "Allow"

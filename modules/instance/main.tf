@@ -31,6 +31,11 @@ locals {
     # scripts/issue-bucket-keys.sh, never typed.
     backup-s3-key    = "S3 key of the backup bucket only (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY of the backup CronJob), JSON access_key + secret_key."
     elearning-s3-key = "S3 key of the e-learning bucket only (S3_ACCESS_KEY / S3_SECRET_KEY of elearning-api), JSON access_key + secret_key."
+    # MAIR-1274: the templates bucket has two keys, the API's (read only) and
+    # the publication CI's (write, copied into the GitHub environment of
+    # mairie360/Templates). Same JSON.
+    templates-s3-key         = "Read-only S3 key of the templates bucket (DOCUMENT_TEMPLATES_ACCESS_KEY / _SECRET_KEY of mairie360-api), JSON access_key + secret_key."
+    templates-publish-s3-key = "S3 key the CI of mairie360/Templates publishes the document templates with (its GitHub environment), JSON access_key + secret_key."
   }
 }
 

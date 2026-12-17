@@ -201,12 +201,34 @@ scripts/tf.sh iam apply              # applications + bucket policies
 scripts/issue-bucket-keys.sh         # one key per application -> /<org>/<env>/<purpose>-s3-key
 ```
 
-then the ansible role `k8s_instance_secrets` reads `backup-s3-key` and
-`elearning-s3-key` from the vault and seals them (playbooks/secrets.yml). Once
+then the ansible role `k8s_instance_secrets` reads `backup-s3-key`,
+`elearning-s3-key` and `templates-s3-key` from the vault and seals them (playbooks/secrets.yml). Once
 every instance runs on its new keys, delete the old hand-made keys with
 project-wide rights (`scw iam api-key list`). Rotation:
 `scripts/issue-bucket-keys.sh --rotate <env>/<purpose>`, reseal, then delete the
 previous key it prints.
+
+## Document templates bucket (MAIR-1274)
+
+Each instance has a `<org>-templates-<env>` bucket (`modules/instance/templates.tf`,
+versioned, private, previous versions kept a year) holding the bundle of Typst
+templates `mairie360-api` renders its PDF documents with
+(`templates/bundle.tar.gz`, epic MAIR-1263). Two keys reach it, both issued by
+`scripts/issue-bucket-keys.sh`:
+
+- `<env>/templates`, vault `templates-s3-key`: the key of the API, **read
+  only** (bucket policy `ListBucket` / `GetObject`, IAM read sets only), sealed
+  by ansible into `DOCUMENT_TEMPLATES_ACCESS_KEY` / `_SECRET_KEY`;
+- `<env>/templates-publish`, vault `templates-publish-s3-key`: the key of the
+  publication CI of `mairie360/Templates` (`ListBucket` / `GetObject` /
+  `PutObject`, no delete), one per env so the staging key cannot write prod.
+  Copy it into the matching GitHub environment of that repository
+  (`TEMPLATES_S3_ACCESS_KEY` / `TEMPLATES_S3_SECRET_KEY`); nobody else writes
+  the bucket.
+
+A bad publication is undone by publishing the previous release again from the
+templates repository (or, by an operator, by restoring the previous version of
+the object).
 
 ## Observability (MAIR-620)
 
@@ -271,11 +293,12 @@ on the instance (MAIR-620).
 
 ## Vault of the instance secrets (MAIR-617)
 
-`modules/instance` creates seven **protected** Secret Manager secrets per
+`modules/instance` creates nine **protected** Secret Manager secrets per
 instance under `/<org>/<env>`: `restic-password`, `admin-password`,
 `sealing-keys`, the external values the CI reads (MAIR-803):
 `resend-api-key`, `cockpit-token`, and the bucket keys (MAIR-619):
-`backup-s3-key`, `elearning-s3-key`. Terraform creates the secrets only, never a value: role
+`backup-s3-key`, `elearning-s3-key`, `templates-s3-key` and
+`templates-publish-s3-key` (MAIR-1274). Terraform creates the secrets only, never a value: role
 `k8s_instance_secrets` of `ansible` finds them by path and name, adds the
 versions and reads them back, and stops when one is missing. Rename nothing
 here without changing its `vault_entries`.

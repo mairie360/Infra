@@ -23,6 +23,9 @@ output "buckets" {
     backup = "${var.org_id}-backups-${var.env_name}"
     # course attachments of elearning-api (S3_BUCKET).
     elearning = "${var.org_id}-elearning-${var.env_name}"
+    # document templates (MAIR-1274): read by mairie360-api, written by the
+    # publication CI of mairie360/Templates only.
+    templates = "${var.org_id}-templates-${var.env_name}"
   }
 }
 
@@ -36,5 +39,12 @@ output "bucket_key_secrets" {
   value = {
     backup    = "backup-s3-key"
     elearning = "elearning-s3-key"
+    # read-only key of mairie360-api (DOCUMENT_TEMPLATES_ACCESS_KEY / _SECRET_KEY).
+    templates = "templates-s3-key"
   }
+}
+
+output "templates_publish_key_secret" {
+  description = "Vault secret holding the key the CI of mairie360/Templates publishes with (JSON access_key / secret_key)."
+  value       = "templates-publish-s3-key"
 }
