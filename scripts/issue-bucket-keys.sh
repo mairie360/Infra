@@ -81,6 +81,9 @@ done
 
 if [ ${#cleanup[@]} -gt 0 ]; then
   echo
-  echo "Reseal the instances (ansible playbooks/secrets.yml), sync, then delete the previous keys:"
+  echo "Reseal the instances (ansible playbooks/secrets.yml), sync, then delete the previous keys."
+  echo "A templates-publish key also goes into its GitHub environment of mairie360/Templates"
+  echo "(TEMPLATES_S3_ACCESS_KEY / TEMPLATES_S3_SECRET_KEY): delete the previous one only once a"
+  echo "publication with the new key succeeded. Previous keys:"
   printf '  %s\n' "${cleanup[@]}"
 fi

@@ -25,8 +25,9 @@ run "one_application_per_instance_bucket" {
     condition = toset([for b in output.bucket_keys : b.name]) == toset([
       "mairie360-backups-dev", "mairie360-backups-staging", "mairie360-backups-prod",
       "mairie360-elearning-dev", "mairie360-elearning-staging", "mairie360-elearning-prod",
+      "mairie360-templates-dev", "mairie360-templates-staging", "mairie360-templates-prod",
     ])
-    error_message = "Every backup and e-learning bucket of the group has its own application."
+    error_message = "Every backup, e-learning and templates bucket of the group has its own application."
   }
 
   assert {
@@ -53,10 +54,10 @@ run "bucket_policy_lists_only_its_own_key_for_objects" {
     condition = alltrue([
       for k, p in scaleway_object_bucket_policy.instance : alltrue([
         for s in jsondecode(p.policy).Statement :
-        s.Sid == "own-key-objects" || s.Sid == "operators" || alltrue([for a in s.Action : !contains(["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:*"], a)])
+        s.Sid == "own-key-objects" || s.Sid == "operators" || (s.Sid == "publisher-objects" && endswith(k, "/templates")) || alltrue([for a in s.Action : !contains(["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:*"], a)])
       ])
     ])
-    error_message = "Only the bucket's own key (and the operators) may touch its objects: the CI only reads and writes its configuration."
+    error_message = "Only the bucket's own key, the templates publication key on a templates bucket, and the operators may touch its objects: the CI only reads and writes its configuration."
   }
 
   assert {
@@ -138,4 +139,63 @@ run "refuses_an_operator_that_is_not_a_uuid" {
   }
 
   expect_failures = [var.operator_user_ids]
+}
+
+# MAIR-1274: mairie360-api only reads the templates bucket; the CI of
+# mairie360/Templates publishes with a key of its own, per env, without delete.
+run "mair_1274_templates_bucket_read_by_the_api_written_by_its_publisher" {
+  command = apply
+
+  assert {
+    condition = alltrue([
+      for env in ["dev", "staging", "prod"] :
+      one([for st in jsondecode(scaleway_object_bucket_policy.instance["${env}/templates"].policy).Statement : st if st.Sid == "own-key-objects"]).Action == ["s3:ListBucket", "s3:GetObject"]
+    ])
+    error_message = "The key of the API lists and reads the templates bucket, never writes it."
+  }
+
+  assert {
+    condition = alltrue([
+      for env in ["dev", "staging", "prod"] : alltrue([
+        for r in scaleway_iam_policy.bucket["${env}/templates"].rule :
+        toset(r.permission_set_names) == toset(["ObjectStorageBucketsRead", "ObjectStorageObjectsRead"])
+      ])
+    ])
+    error_message = "Even its IAM policy only grants the API key read permission sets."
+  }
+
+  assert {
+    condition = alltrue([
+      for env in ["dev", "staging", "prod"] :
+      one([for st in jsondecode(scaleway_object_bucket_policy.instance["${env}/templates"].policy).Statement : st if st.Sid == "publisher-objects"]).Action == ["s3:ListBucket", "s3:GetObject", "s3:PutObject"]
+    ])
+    error_message = "The publication key writes the bundle and deletes nothing."
+  }
+
+  assert {
+    condition = alltrue([
+      for k, p in scaleway_object_bucket_policy.instance :
+      endswith(k, "/templates") || length([for st in jsondecode(p.policy).Statement : st if st.Sid == "publisher-objects"]) == 0
+    ])
+    error_message = "The publication key reaches the templates buckets only."
+  }
+
+  assert {
+    condition = alltrue([
+      for p in scaleway_iam_policy.templates_publisher : alltrue([
+        for r in p.rule : one(r.project_ids) == var.project_id && !contains(r.permission_set_names, "ObjectStorageObjectsDelete") && alltrue([for s in r.permission_set_names : !endswith(s, "FullAccess")])
+      ])
+    ])
+    error_message = "The publication key cannot delete an object, in the group's project only."
+  }
+
+  assert {
+    condition     = output.bucket_keys["prod/templates-publish"].secret == "/mairie360/prod/templates-publish-s3-key" && output.bucket_keys["dev/templates"].secret == "/mairie360/dev/templates-s3-key"
+    error_message = "issue-bucket-keys.sh puts the API key and the publication key in their vault secrets."
+  }
+
+  assert {
+    condition     = output.bucket_keys["staging/templates-publish"].name == "mairie360-templates-staging"
+    error_message = "One publication key per templates bucket: the staging key cannot write prod."
+  }
 }

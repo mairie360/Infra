@@ -4,10 +4,17 @@ output "ci_application_ids" {
 }
 
 output "bucket_keys" {
-  description = "Per \"<env>/<purpose>\": bucket, IAM application and vault secret of its key (scripts/issue-bucket-keys.sh)."
-  value = {
-    for k, b in local.instance_buckets : k => merge(b, { application_id = scaleway_iam_application.bucket[k].id })
-  }
+  description = "Per \"<env>/<purpose>\" (plus \"<env>/templates-publish\"): bucket, IAM application and vault secret of its key (scripts/issue-bucket-keys.sh)."
+  value = merge(
+    {
+      for k, b in local.instance_buckets : k => merge(b, { application_id = scaleway_iam_application.bucket[k].id })
+    },
+    # MAIR-1274: "<env>/templates-publish", the publication key of the
+    # templates bucket (copied into the GitHub environment of mairie360/Templates).
+    {
+      for k, b in local.templates_publishers : k => merge(b, { application_id = scaleway_iam_application.templates_publisher[k].id })
+    },
+  )
 }
 
 output "attack_project_id" {

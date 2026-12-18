@@ -28,6 +28,11 @@ output "elearning_bucket" {
   value       = scaleway_object_bucket.elearning.name
 }
 
+output "templates_bucket" {
+  description = "Name of the document templates bucket (DOCUMENT_TEMPLATES_BUCKET of mairie360-api, bucket of the publication CI of mairie360/Templates)."
+  value       = scaleway_object_bucket.templates.name
+}
+
 # Built from the base url: push_url already ends with a push path
 # (/api/v1/push for metrics, /otlp/v1/traces for traces).
 output "cockpit_endpoints" {
