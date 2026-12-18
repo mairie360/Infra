@@ -5,8 +5,8 @@
 #   scripts/issue-cockpit-tokens.sh <org> prod            # only these envs
 #   scripts/issue-cockpit-tokens.sh --rotate <org> prod
 #
-# Creates a Cockpit token limited to pushing metrics and traces
-# (write_only_metrics, write_only_traces) named <org>-<env>-collector, and
+# Creates a Cockpit token limited to pushing metrics, traces and logs
+# (write_only_metrics, write_only_traces, write_only_logs, MAIR-1361) named <org>-<env>-collector, and
 # stores its secret key as a new version of /<org>/<env>/cockpit-token,
 # disabling the previous one. Never printed nor written to disk, never in the
 # Terraform state: role k8s_instance_secrets of mairie360/ansible reads it from
@@ -63,7 +63,7 @@ for env in "${envs[@]}"; do
     continue
   fi
   old=$(scw cockpit token list region="$region" project-id="$project_id" -o json | jq -r --arg n "$name" '.[] | select(.name == $n) | .id')
-  scopes=(token-scopes.0=write_only_metrics token-scopes.1=write_only_traces)
+  scopes=(token-scopes.0=write_only_metrics token-scopes.1=write_only_traces token-scopes.2=write_only_logs)
   [ "$env" = hub ] && scopes=(token-scopes.0=write_only_metrics)
   created=$(scw cockpit token create region="$region" project-id="$project_id" name="$name" "${scopes[@]}" -o json)
   jq -j '.secret_key' <<<"$created" \

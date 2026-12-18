@@ -247,10 +247,11 @@ the previous key.
 
 ## Observability (MAIR-620)
 
-Each instance gets two Cockpit data sources, `<org>-<env>-metrics` (31 days)
-and `<org>-<env>-traces` (7 days), for its OpenTelemetry Collector
+Each instance gets three Cockpit data sources, `<org>-<env>-metrics` (31 days),
+`<org>-<env>-traces` (7 days) and `<org>-<env>-logs` (30 days, MAIR-1361: pod and
+system logs, IP addresses included), for its OpenTelemetry Collector
 (Deploiment `charts/observability`). The token the collector pushes with is a
-Cockpit token limited to `write_only_metrics` + `write_only_traces`, issued
+Cockpit token limited to `write_only_metrics` + `write_only_traces` + `write_only_logs`, issued
 once per instance straight into `/<org>/<env>/cockpit-token` (never in the
 state); ansible seals it as `COCKPIT_TOKEN`:
 

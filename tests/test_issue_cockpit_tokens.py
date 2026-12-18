@@ -61,7 +61,7 @@ class IssueCockpitTokens(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls.read_text()
         self.assertIn("cockpit token create region=fr-par project-id=proj-1 name=mairie360-dev-collector "
-                      "token-scopes.0=write_only_metrics token-scopes.1=write_only_traces", calls)
+                      "token-scopes.0=write_only_metrics token-scopes.1=write_only_traces token-scopes.2=write_only_logs", calls)
         self.assertIn("secret-id=sec:/mairie360/prod disable-previous=true", calls)
         self.assertIn("STDIN cockpit-secret\n", calls, "the raw token, as COCKPIT_TOKEN expects")
         self.assertNotIn("cockpit-secret", result.stdout + result.stderr)

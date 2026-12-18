@@ -34,12 +34,13 @@ output "templates_bucket" {
 }
 
 # Built from the base url: push_url already ends with a push path
-# (/api/v1/push for metrics, /otlp/v1/traces for traces).
+# (/api/v1/push for metrics, /otlp/v1/traces for traces, /otlp/v1/logs for logs).
 output "cockpit_endpoints" {
   description = "OTLP push URLs of the instance's Cockpit data sources (observability.cockpit.* of the Deploiment values)."
   value = {
     metricsEndpoint = "${trimsuffix(scaleway_cockpit_source.metrics.url, "/")}/otlp/v1/metrics"
     tracesEndpoint  = "${trimsuffix(scaleway_cockpit_source.traces.url, "/")}/otlp/v1/traces"
+    logsEndpoint    = "${trimsuffix(scaleway_cockpit_source.logs.url, "/")}/otlp/v1/logs"
   }
 }
 
