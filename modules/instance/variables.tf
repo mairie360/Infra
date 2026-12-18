@@ -89,6 +89,7 @@ variable "cockpit_retention_days" {
   type = object({
     metrics = optional(number, 31)
     traces  = optional(number, 7)
+    logs    = optional(number, 30)
   })
   default = {}
 }

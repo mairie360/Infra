@@ -25,6 +25,14 @@ override_resource {
   }
 }
 
+override_resource {
+  target = scaleway_cockpit_source.logs
+  values = {
+    push_url = "https://ijkl.logs.cockpit.fr-par.scw.cloud/otlp/v1/logs"
+    url      = "https://ijkl.logs.cockpit.fr-par.scw.cloud"
+  }
+}
+
 variables {
   org_id     = "mairie360"
   env_name   = "prod"
@@ -65,5 +73,26 @@ run "otlp_endpoints_for_the_collector" {
   assert {
     condition     = output.cockpit_endpoints.tracesEndpoint == "https://efgh.traces.cockpit.fr-par.scw.cloud/otlp/v1/traces"
     error_message = "tracesEndpoint is the source's base url + /otlp/v1/traces, once."
+  }
+}
+
+# MAIR-1361: a logs source per instance, kept 30 days (the technical_logs period
+# of the Deploiment decisions) and exposed to the collector.
+run "logs_source_and_endpoint" {
+  command = apply
+
+  assert {
+    condition     = scaleway_cockpit_source.logs.type == "logs" && scaleway_cockpit_source.logs.name == "mairie360-prod-logs"
+    error_message = "One logs data source per instance, named <org>-<env>-logs."
+  }
+
+  assert {
+    condition     = scaleway_cockpit_source.logs.retention_days == 30
+    error_message = "Logs are kept 30 days by default."
+  }
+
+  assert {
+    condition     = output.cockpit_endpoints.logsEndpoint == "https://ijkl.logs.cockpit.fr-par.scw.cloud/otlp/v1/logs"
+    error_message = "logsEndpoint is the source's base url + /otlp/v1/logs, once."
   }
 }
