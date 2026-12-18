@@ -15,15 +15,6 @@ mock_provider "scaleway" {
   }
 }
 
-# A logs source's url (MAIR-1361).
-override_resource {
-  target = scaleway_cockpit_source.logs
-  values = {
-    push_url = "https://ijkl.logs.cockpit.fr-par.scw.cloud/loki/api/v1/push"
-    url      = "https://ijkl.logs.cockpit.fr-par.scw.cloud"
-  }
-}
-
 # A traces source's push_url ends with /otlp/v1/traces (file level: the
 # sources are created by the first run).
 override_resource {
@@ -31,6 +22,14 @@ override_resource {
   values = {
     push_url = "https://efgh.traces.cockpit.fr-par.scw.cloud/otlp/v1/traces"
     url      = "https://efgh.traces.cockpit.fr-par.scw.cloud"
+  }
+}
+
+override_resource {
+  target = scaleway_cockpit_source.logs
+  values = {
+    push_url = "https://ijkl.logs.cockpit.fr-par.scw.cloud/otlp/v1/logs"
+    url      = "https://ijkl.logs.cockpit.fr-par.scw.cloud"
   }
 }
 
@@ -77,8 +76,9 @@ run "otlp_endpoints_for_the_collector" {
   }
 }
 
-# MAIR-1361: a logs source per instance, kept 30 days, with its OTLP endpoint.
-run "logs_source_per_instance" {
+# MAIR-1361: a logs source per instance, kept 30 days (the technical_logs period
+# of the Deploiment decisions) and exposed to the collector.
+run "logs_source_and_endpoint" {
   command = apply
 
   assert {
@@ -88,11 +88,11 @@ run "logs_source_per_instance" {
 
   assert {
     condition     = scaleway_cockpit_source.logs.retention_days == 30
-    error_message = "Logs are kept 30 days by default (technical_logs of the GDPR decision)."
+    error_message = "Logs are kept 30 days by default."
   }
 
   assert {
     condition     = output.cockpit_endpoints.logsEndpoint == "https://ijkl.logs.cockpit.fr-par.scw.cloud/otlp/v1/logs"
-    error_message = "logsEndpoint is the source's base url + /otlp/v1/logs, for Deploiment."
+    error_message = "logsEndpoint is the source's base url + /otlp/v1/logs, once."
   }
 }

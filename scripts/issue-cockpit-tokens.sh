@@ -6,7 +6,7 @@
 #   scripts/issue-cockpit-tokens.sh --rotate <org> prod
 #
 # Creates a Cockpit token limited to pushing metrics, traces and logs
-# (write_only_metrics, write_only_traces, write_only_logs) named <org>-<env>-collector, and
+# (write_only_metrics, write_only_traces, write_only_logs, MAIR-1361) named <org>-<env>-collector, and
 # stores its secret key as a new version of /<org>/<env>/cockpit-token,
 # disabling the previous one. Never printed nor written to disk, never in the
 # Terraform state: role k8s_instance_secrets of mairie360/ansible reads it from
