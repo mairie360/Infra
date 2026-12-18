@@ -230,6 +230,21 @@ A bad publication is undone by publishing the previous release again from the
 templates repository (or, by an operator, by restoring the previous version of
 the object).
 
+Order of a first rollout: `orgs/` creates the bucket before `iam/` gives it
+its bucket policy, and until then the other bucket keys of the project, whose
+IAM rights are project-wide, could write it. Apply `iam/` right after `orgs/`,
+then let the first publication of the templates CI write
+`templates/bundle.tar.gz` (any object found at that key is replaced, and its
+earlier versions stay listed for an operator to check), and only then set
+`global.templatesBucket` in Deploiment: the API reads nothing from the bucket
+before.
+
+Rotating `<env>/templates-publish`: reseal is not enough, the key lives in the
+GitHub environment of `mairie360/Templates`. Copy the new key into
+`TEMPLATES_S3_ACCESS_KEY` / `TEMPLATES_S3_SECRET_KEY` of that environment,
+check that a publication (or a promotion) to it succeeds, and only then delete
+the previous key.
+
 ## Observability (MAIR-620)
 
 Each instance gets two Cockpit data sources, `<org>-<env>-metrics` (31 days)
