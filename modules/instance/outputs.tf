@@ -40,6 +40,7 @@ output "cockpit_endpoints" {
   value = {
     metricsEndpoint = "${trimsuffix(scaleway_cockpit_source.metrics.url, "/")}/otlp/v1/metrics"
     tracesEndpoint  = "${trimsuffix(scaleway_cockpit_source.traces.url, "/")}/otlp/v1/traces"
+    logsEndpoint    = "${trimsuffix(scaleway_cockpit_source.logs.url, "/")}/otlp/v1/logs"
   }
 }
 
