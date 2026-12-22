@@ -1,0 +1,130 @@
+{{- range $apiName, $apiConfig := .Values.instances }}
+{{- if $apiConfig.enabled }}
+{{- $ctx := dict "root" $ "name" $apiName }}
+{{- if and (eq $apiName "compliance-api") (not ((($.Values.global).compliance).enabled)) }}
+{{- fail "APIs.instances.compliance-api needs global.compliance.enabled=true (its database role, Redis account and settings, MAIR-498)" }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $.Release.Name }}-{{ $apiName }}
+  labels:
+    {{- include "apis.labels" $ | nindent 4 }}
+    app.kubernetes.io/name: {{ $apiName }}
+    app: {{ $apiName }}
+  annotations:
+    # Les APIs démarrent après la base (wave 0) et les migrations (wave 1).
+    argocd.argoproj.io/sync-wave: "2"
+spec:
+  replicas: {{ $apiConfig.replicaCount | default 1 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: {{ $.Values.strategy.maxSurge }}
+      maxUnavailable: {{ $.Values.strategy.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "apis.instanceSelectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "apis.instancePodLabels" $ctx | nindent 8 }}
+    spec:
+      automountServiceAccountToken: {{ $.Values.automountServiceAccountToken }}
+      {{- with $.Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $.Values.global.imagePullSecret }}
+      imagePullSecrets:
+        - name: {{ . }}
+      {{- end }}
+      {{- with $.Values.waitForDb }}
+      {{- if .enabled }}
+      # The API panics when Postgres does not answer within 30 s (API_lib), and
+      # the restart backoff then delays it for minutes once the database is
+      # back (after a reboot of the machine, for instance). Start it only once
+      # Postgres accepts connections.
+      initContainers:
+        - name: wait-for-db
+          image: "{{ .image.repository }}:{{ .image.tag }}"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- toYaml $.Values.containerSecurityContext | nindent 12 }}
+          env:
+            - name: DB_HOST
+              value: {{ printf "%s-database" $.Release.Name | quote }}
+            - name: DB_PORT
+              value: "5432"
+            # The uid 65532 has no passwd entry: without a user name libpq
+            # cannot build the startup packet and pg_isready never succeeds.
+            # No password is sent, the ping only checks that Postgres answers.
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "apis.dbSecretName" $ }}
+                  key: POSTGRES_USER
+            {{- with (include "mairie360.dbTlsEnv" $ | trim) }}{{ . | nindent 12 }}{{- end }}
+          {{- if include "mairie360.dbTls" $ }}
+          volumeMounts:
+            {{- with (include "mairie360.dbTlsVolumeMount" $ | trim) }}{{ . | nindent 12 }}{{- end }}
+          {{- end }}
+          command:
+            - sh
+            - -c
+            - |
+              until pg_isready -q -h "$DB_HOST" -p "$DB_PORT"; do
+                echo "Waiting for Postgres at $DB_HOST:$DB_PORT..."; sleep 2
+              done
+          resources:
+            {{- toYaml .resources | nindent 12 }}
+      {{- end }}
+      {{- end }}
+      containers:
+        - name: {{ $apiName }}
+          image: "{{ $apiConfig.image.repository }}:{{ required (printf "APIs.instances.%s.image.tag est obligatoire (pas de :latest)" $apiName) $apiConfig.image.tag }}"
+          imagePullPolicy: {{ $apiConfig.image.pullPolicy | default "IfNotPresent" }}
+          securityContext:
+            {{- toYaml $.Values.containerSecurityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: 3000
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          env:
+            {{- include "apis.commonEnv" $ctx | nindent 12 }}
+            {{- include "mairie360.featureFlagsEnv" $ | nindent 12 }}
+            {{- with (include "mairie360.dbTlsEnv" $ | trim) }}{{ . | nindent 12 }}{{- end }}
+            {{- with $apiConfig.env }}
+            {{- include "mairie360.instanceEnv" (dict "root" $ "env" . "where" (printf "APIs.instances.%s.env" $apiName)) | nindent 12 }}
+            {{- end }}
+          resources:
+            {{- toYaml ($apiConfig.resources | default $.Values.resources) | nindent 12 }}
+          {{- if or $.Values.writableDirs (include "mairie360.dbTls" $) }}
+          volumeMounts:
+            {{- range $.Values.writableDirs }}
+            - name: {{ .name }}
+              mountPath: {{ .mountPath }}
+            {{- end }}
+            {{- with (include "mairie360.dbTlsVolumeMount" $ | trim) }}{{ . | nindent 12 }}{{- end }}
+          {{- end }}
+      {{- if or $.Values.writableDirs (include "mairie360.dbTls" $) }}
+      volumes:
+        {{- range $.Values.writableDirs }}
+        - name: {{ .name }}
+          emptyDir:
+            {{- with .sizeLimit }}
+            sizeLimit: {{ . }}
+            {{- end }}
+        {{- end }}
+        {{- with (include "mairie360.dbTlsVolume" $ | trim) }}{{ . | nindent 8 }}{{- end }}
+      {{- end }}
+{{- end }}
+{{- end }}

@@ -1,0 +1,361 @@
+suite: observability (MAIR-131)
+# POC: one OpenTelemetry Collector per instance relaying core-api traces and
+# pod CPU/RAM to Scaleway Cockpit. Off by default; one flag turns on the
+# collector and the OTEL_* variables of the APIs together.
+values:
+  - fixtures/legacy-platform-values.yaml
+tests:
+  - it: renders nothing while global.observability.enabled=false (default)
+    set:
+      global.observability.enabled: false
+    templates:
+      - charts/observability/templates/deployment.yaml
+      - charts/observability/templates/configmap.yaml
+      - charts/observability/templates/service.yaml
+      - charts/observability/templates/rbac.yaml
+      - charts/observability/templates/network-policy.yaml
+      - charts/observability/templates/secret.yaml
+    asserts:
+      - hasDocuments: { count: 0 }
+
+  - it: refuses to render without the Cockpit endpoints
+    set:
+      global.observability.enabled: true
+      observability.cockpit.metricsEndpoint: ""
+      observability.cockpit.tracesEndpoint: ""
+    templates: [charts/observability/templates/deployment.yaml]
+    asserts:
+      - failedTemplate:
+          errorPattern: "observability.cockpit.metricsEndpoint is required"
+
+  - it: only the API pods may send OTLP to the collector
+    set:
+      global.observability.enabled: true
+      observability.cockpit.metricsEndpoint: "https://m.example.com/otlp/v1/metrics"
+      observability.cockpit.tracesEndpoint: "https://t.example.com/otlp/v1/traces"
+    templates: [charts/observability/templates/network-policy.yaml]
+    asserts:
+      - equal:
+          path: spec.podSelector.matchLabels["app.kubernetes.io/component"]
+          value: telemetry
+      - equal:
+          path: spec.ingress[0].from[0].podSelector.matchLabels["app.kubernetes.io/component"]
+          value: api
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - { protocol: TCP, port: 4317 }
+            - { protocol: TCP, port: 4318 }
+
+  - it: the Cockpit token is only read from the Secret, never inlined
+    set:
+      global.observability.enabled: true
+      observability.cockpit.metricsEndpoint: "https://m.example.com/otlp/v1/metrics"
+      observability.cockpit.tracesEndpoint: "https://t.example.com/otlp/v1/traces"
+    templates:
+      - charts/observability/templates/deployment.yaml
+      - charts/observability/templates/secret.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: COCKPIT_TOKEN
+            valueFrom:
+              secretKeyRef: { name: RELEASE-NAME-cockpit-secret, key: COCKPIT_TOKEN }
+        template: charts/observability/templates/deployment.yaml
+      # secret.create defaults to false: a SealedSecret provides it
+      - hasDocuments: { count: 0 }
+        template: charts/observability/templates/secret.yaml
+
+  - it: core-api gets the OTEL_* SDK variables pointing at the collector when enabled
+    set:
+      global.observability.enabled: true
+      observability.cockpit.metricsEndpoint: "https://m.example.com/otlp/v1/metrics"
+      observability.cockpit.tracesEndpoint: "https://t.example.com/otlp/v1/traces"
+    templates: [charts/APIs/templates/deployment.yaml]
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-core-api
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: { name: OTEL_SERVICE_NAME, value: core-api }
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: { name: OTEL_EXPORTER_OTLP_ENDPOINT, value: "http://RELEASE-NAME-otel-collector:4318" }
+
+  - it: the other APIs get no OTEL_* variable (POC on core-api only)
+    set:
+      global.observability.enabled: true
+      observability.cockpit.metricsEndpoint: "https://m.example.com/otlp/v1/metrics"
+      observability.cockpit.tracesEndpoint: "https://t.example.com/otlp/v1/traces"
+    templates: [charts/APIs/templates/deployment.yaml]
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-project-api
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: { name: OTEL_SERVICE_NAME, value: project-api }
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: { name: OTEL_EXPORTER_OTLP_PROTOCOL, value: "http/protobuf" }
+
+  - it: no API gets an OTEL_* variable while disabled
+    set:
+      global.observability.enabled: false
+    templates: [charts/APIs/templates/deployment.yaml]
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-core-api
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: { name: OTEL_SERVICE_NAME, value: core-api }
+
+  # MAIR-501: traces carry actions only; the usage ledger is scraped, filtered and exported.
+  - it: every span keeps the allowlisted attributes only
+    set:
+      global.observability.enabled: true
+      # The masking of MAIR-498 is pinned in compliance_service_test.yaml.
+      observability.logMasking.enabled: false
+      observability.cockpit.metricsEndpoint: "https://m.example.com/otlp/v1/metrics"
+      observability.cockpit.tracesEndpoint: "https://t.example.com/otlp/v1/traces"
+    templates: [charts/observability/templates/configmap.yaml]
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'keep_keys\(span\.attributes, \["http\.request\.method", "http\.method", "http\.route"'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'processors: \[memory_limiter, transform/span-allowlist, resource, batch\]'
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: 'prometheus/usage|otlphttp/usage'
+
+  - it: scrapes the usage ledgers, drops counts under the threshold and exports to Mairie 360 when asked
+    set:
+      global.observability.enabled: true
+      observability.cockpit.metricsEndpoint: "https://m.example.com/otlp/v1/metrics"
+      observability.cockpit.tracesEndpoint: "https://t.example.com/otlp/v1/traces"
+      observability.usage.enabled: true
+      observability.usage.threshold: 7
+      observability.usage.services: [{ name: core-api, port: 3000 }, { name: user-bff, port: 4000 }]
+      observability.usage.export.enabled: true
+      observability.usage.export.endpoint: "https://usage.example.com/v1/metrics"
+      observability.usage.export.mairie: "ville-exemple"
+    templates: [charts/observability/templates/configmap.yaml]
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '- "RELEASE-NAME-core-api:3000"\s+- "RELEASE-NAME-user-bff:4000"'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'value_double < 7 and value_int < 7'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'keep_keys\(datapoint\.attributes, \["service", "operation", "method", "status", "period_start"\]\)'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'set\(resource\.attributes\["mairie360\.mairie"\], "ville-exemple"\)'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'exporters: \[otlphttp/cockpit-metrics, otlphttp/usage\]'
+
+  - it: the export needs its endpoint
+    set:
+      global.observability.enabled: true
+      observability.cockpit.metricsEndpoint: "https://m.example.com/otlp/v1/metrics"
+      observability.cockpit.tracesEndpoint: "https://t.example.com/otlp/v1/traces"
+      observability.usage.enabled: true
+      observability.usage.services: [{ name: core-api, port: 3000 }]
+      observability.usage.export.enabled: true
+    templates: [charts/observability/templates/deployment.yaml]
+    asserts:
+      - failedTemplate:
+          errorPattern: "observability.usage.export.endpoint is required"
+
+  - it: only the collector reaches /internal/usage, on the listed ports
+    set:
+      global.observability.enabled: true
+      observability.cockpit.metricsEndpoint: "https://m.example.com/otlp/v1/metrics"
+      observability.cockpit.tracesEndpoint: "https://t.example.com/otlp/v1/traces"
+      observability.usage.enabled: true
+      observability.usage.services: [{ name: core-api, port: 3000 }, { name: user-bff, port: 4000 }]
+    templates: [charts/observability/templates/network-policy-usage.yaml]
+    asserts:
+      - equal:
+          path: spec.podSelector.matchExpressions[0].values
+          value: [api, bff]
+      - equal:
+          path: spec.ingress[0].from[0].podSelector.matchLabels["app.kubernetes.io/component"]
+          value: telemetry
+      - equal:
+          path: spec.ingress[0].ports
+          value:
+            - { protocol: TCP, port: 3000 }
+            - { protocol: TCP, port: 4000 }
+
+  # MAIR-1362: logs of the pods and of the machine to the Cockpit logs source.
+  - it: without a logs endpoint the collector reads no file and keeps its non-root pod
+    set:
+      global.observability.enabled: true
+      observability.cockpit.metricsEndpoint: "https://m.example.com/otlp/v1/metrics"
+      observability.cockpit.tracesEndpoint: "https://t.example.com/otlp/v1/traces"
+    templates:
+      - charts/observability/templates/configmap.yaml
+      - charts/observability/templates/deployment.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: 'filelog|file_storage|journald'
+        template: charts/observability/templates/configmap.yaml
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsNonRoot
+          value: true
+        template: charts/observability/templates/deployment.yaml
+      - notExists:
+          path: spec.template.spec.volumes[1]
+        template: charts/observability/templates/deployment.yaml
+
+  - it: reads the pods of the instance and of kube-system and the host files, with saved positions
+    set:
+      global.observability.enabled: true
+      observability.cockpit.metricsEndpoint: "https://m.example.com/otlp/v1/metrics"
+      observability.cockpit.tracesEndpoint: "https://t.example.com/otlp/v1/traces"
+      observability.cockpit.logsEndpoint: "https://l.example.com/otlp/v1/logs"
+    release:
+      name: r
+      namespace: mairie360-dev
+    templates: [charts/observability/templates/configmap.yaml]
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '- "/var/log/pods/mairie360-dev_\*/\*/\*\.log"\s+- "/var/log/pods/kube-system_\*/\*/\*\.log"'
+      # The collector does not read its own output.
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'exclude:\s+- "/var/log/pods/mairie360-dev_r-otel-collector-\*/otel-collector/\*\.log"'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'filelog/host:\s+include:\s+- "/var/log/syslog"\s+- "/var/log/auth\.log"'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'storage: file_storage/logs'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'extensions: \[health_check, file_storage/logs\]'
+      # The journal needs journalctl, which the image lacks.
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: 'journald:'
+
+  - it: drops the probes and the debug of Cilium and CoreDNS before the masking
+    set:
+      global.observability.enabled: true
+      observability.cockpit.metricsEndpoint: "https://m.example.com/otlp/v1/metrics"
+      observability.cockpit.tracesEndpoint: "https://t.example.com/otlp/v1/traces"
+      observability.cockpit.logsEndpoint: "https://l.example.com/otlp/v1/logs"
+    templates: [charts/observability/templates/configmap.yaml]
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'filter/noisy-logs:\s+error_mode: ignore\s+logs:\s+log_record:'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'k8s\.namespace\.name\\"\] == \\"kube-system\\" and IsMatch\(resource\.attributes\[\\"k8s\.container\.name\\"\], \\"\^cilium\\"\)'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'processors: \[memory_limiter, filter/noisy-logs, transform/mask-personal-data, resource, batch\]'
+
+  - it: the logs of every flow are masked, the journald receiver only on request
+    set:
+      global.observability.enabled: true
+      observability.cockpit.metricsEndpoint: "https://m.example.com/otlp/v1/metrics"
+      observability.cockpit.tracesEndpoint: "https://t.example.com/otlp/v1/traces"
+      observability.cockpit.logsEndpoint: "https://l.example.com/otlp/v1/logs"
+      observability.logs.journald.enabled: true
+    templates: [charts/observability/templates/configmap.yaml]
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'receivers: \[otlp, filelog/pods, filelog/host, journald\]\s+processors: \[memory_limiter, filter/noisy-logs, transform/mask-personal-data'
+
+  - it: the pod reads the host read-only, keeps its positions on the node and is replaced, never doubled
+    set:
+      global.observability.enabled: true
+      observability.cockpit.metricsEndpoint: "https://m.example.com/otlp/v1/metrics"
+      observability.cockpit.tracesEndpoint: "https://t.example.com/otlp/v1/traces"
+      observability.cockpit.logsEndpoint: "https://l.example.com/otlp/v1/logs"
+    templates: [charts/observability/templates/deployment.yaml]
+    asserts:
+      - equal: { path: spec.strategy.type, value: Recreate }
+      - equal: { path: spec.template.spec.securityContext.runAsUser, value: 0 }
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.capabilities.drop
+          value: ["ALL"]
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: { name: host-logs, mountPath: /var/log, readOnly: true }
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: host-logs
+            hostPath:
+              path: /var/log
+              type: Directory
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: log-positions
+            hostPath:
+              path: /var/lib/mairie360/otel-collector
+              type: DirectoryOrCreate
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: 384Mi
+
+  - it: the egress to the logs data source is opened by name
+    set:
+      global.observability.enabled: true
+      global.networkPolicy.enabled: true
+      global.networkPolicy.egressDefaultDeny: true
+      observability.cockpit.metricsEndpoint: "https://m.example.com/otlp/v1/metrics"
+      observability.cockpit.tracesEndpoint: "https://t.example.com/otlp/v1/traces"
+      observability.cockpit.logsEndpoint: "https://l.example.com/otlp/v1/logs"
+    templates: [charts/observability/templates/network-policy.yaml]
+    asserts:
+      - matchRegex:
+          path: spec.egress[1].toFQDNs[2].matchName
+          pattern: '^l\.example\.com$'
+        documentIndex: 2
+
+  # MAIR-1363: the retention of the Cockpit logs is declared on the collector, where
+  # scripts/check-compliance.py reads it.
+  - it: declares the retention of the Cockpit logs only when logs are sent
+    set:
+      global.observability.enabled: true
+      observability.cockpit.metricsEndpoint: "https://m.example.com/otlp/v1/metrics"
+      observability.cockpit.tracesEndpoint: "https://t.example.com/otlp/v1/traces"
+    templates: [charts/observability/templates/deployment.yaml]
+    asserts:
+      - notExists:
+          path: metadata.annotations["mairie360.fr/cockpit-logs-retention-days"]
+
+  - it: the collector carries the retention of the Cockpit logs data source
+    set:
+      global.observability.enabled: true
+      observability.cockpit.metricsEndpoint: "https://m.example.com/otlp/v1/metrics"
+      observability.cockpit.tracesEndpoint: "https://t.example.com/otlp/v1/traces"
+      observability.cockpit.logsEndpoint: "https://l.example.com/otlp/v1/logs"
+    templates: [charts/observability/templates/deployment.yaml]
+    asserts:
+      - equal:
+          path: metadata.annotations["mairie360.fr/cockpit-logs-retention-days"]
+          value: "30"

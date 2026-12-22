@@ -1,0 +1,76 @@
+suite: shared prod base (MAIR-414)
+# clusters/_base/prod.yaml holds what every prod instance shares; the instance
+# file only sets the domain and the few values the base reads through `tpl`.
+values:
+  - ../../../clusters/_base/prod.yaml
+  - ../../../clusters/client-example/instances/prod/values.yaml
+tests:
+  - it: both enabled SSO fronts (login and the single front, MAIR-1423) get the instance's shared COOKIE_DOMAIN
+    templates: [charts/Fronts/templates/deployment.yaml]
+    asserts:
+      - hasDocuments: { count: 2 }
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: { name: COOKIE_DOMAIN, value: ".mairie360.ville-exemple.fr" }
+          count: 1
+
+  - it: both SSO fronts follow an overridden instance domain without a hardcoded host
+    templates: [charts/Fronts/templates/deployment.yaml]
+    set:
+      global.domain: sso.example.test
+    asserts:
+      - hasDocuments: { count: 2 }
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: { name: COOKIE_DOMAIN, value: ".sso.example.test" }
+          count: 1
+
+  # MAIR-794 kept admin.<domain> answering; since the cut-over (MAIR-1423) the
+  # administration is a section of the single front and admin.<domain> redirects to it.
+  - it: MAIR-1423 admin.<domain> answers a 301 to the single front, over the fronts certificate
+    templates: [templates/redirect-ingress.yaml]
+    asserts:
+      - contains:
+          path: spec.tls[0].hosts
+          content: admin.mairie360.ville-exemple.fr
+          any: true
+
+  - it: MAIR-1423 app.<domain> serves the single front at a published release
+    templates: [charts/Fronts/templates/deployment.yaml]
+    documentSelector: { path: metadata.name, value: RELEASE-NAME-mairie360-front }
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].image
+          pattern: '^ghcr\.io/mairie360/mairie360-front:[0-9]+\.[0-9]+\.[0-9]+$'
+
+  # MAIR-612: auth-api sends through the Resend API (MAIR-522) from no-reply@<EMAIL_DOMAIN>
+  # (core-api before prod's cut-over, MAIR-1423).
+  - it: auth-api's PUBLIC_URL and EMAIL_DOMAIN come from the instance
+    templates: [charts/APIs/templates/deployment.yaml]
+    documentSelector: { path: metadata.name, value: RELEASE-NAME-auth-api }
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: { name: PUBLIC_URL, value: "https://login.mairie360.ville-exemple.fr" }
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: { name: EMAIL_DOMAIN, value: "mairie360.ville-exemple.fr" }
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: { name: EMAIL_SENDER_NAME, value: "Mairie360" }
+
+  - it: mairie360-api's course attachment bucket comes from the instance
+    templates: [charts/APIs/templates/deployment.yaml]
+    documentSelector: { path: metadata.name, value: RELEASE-NAME-mairie360-api }
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: { name: S3_BUCKET, value: "ville-exemple-elearning-prod" }
+
+  - it: an instance without global.emailFrom fails to render instead of sending from nowhere
+    set:
+      global.emailFrom: ""
+    templates: [charts/APIs/templates/deployment.yaml]
+    asserts:
+      - failedTemplate:
+          errorPattern: "global.emailFrom is required"

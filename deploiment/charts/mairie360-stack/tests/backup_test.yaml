@@ -1,0 +1,276 @@
+# MAIR-119: encrypted off-machine PostgreSQL backups (pg_dump + restic to S3).
+suite: backup (MAIR-119)
+values:
+  - ../../../clusters/mairie360/instances/staging/values.yaml
+tests:
+  - it: "renders nothing when backup.enabled=false (default: no bucket/secret provisioned yet)"
+    set:
+      # staging/values.yaml now enables backup (MAIR-231); this test is about
+      # the umbrella chart's own default, so override it back off.
+      backup: { enabled: false }
+    templates:
+      - charts/backup/templates/cronjob.yaml
+      - charts/backup/templates/restore-job.yaml
+      - charts/backup/templates/secret.yaml
+    asserts:
+      - hasDocuments: { count: 0 }
+
+  - it: renders a Forbid-concurrency CronJob labelled component=backup once enabled
+    set:
+      backup:
+        enabled: true
+        schedule: "30 2 * * *"
+        s3: { endpoint: "https://s3.example.com", bucket: "mairie360-staging", region: "fr-par" }
+    templates: [charts/backup/templates/cronjob.yaml]
+    asserts:
+      - equal:
+          path: spec.schedule
+          value: "30 2 * * *"
+      - equal:
+          path: spec.concurrencyPolicy
+          value: Forbid
+      - equal:
+          path: spec.jobTemplate.spec.template.metadata.labels["app.kubernetes.io/component"]
+          value: backup
+      - notExists:
+          path: metadata.annotations["argocd.argoproj.io/hook"]
+
+  - it: the backup pod authenticates to Postgres as the superuser, not a per-API role
+    set:
+      backup:
+        enabled: true
+        s3: { endpoint: "https://s3.example.com", bucket: "mairie360-staging", region: "fr-par" }
+    templates: [charts/backup/templates/cronjob.yaml]
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: PGUSER
+            valueFrom:
+              secretKeyRef: { name: RELEASE-NAME-database-secret, key: POSTGRES_USER }
+
+  - it: no S3/restic credential is ever inlined, only secretKeyRef
+    set:
+      backup:
+        enabled: true
+        s3: { endpoint: "https://s3.example.com", bucket: "mairie360-staging", region: "fr-par" }
+    templates: [charts/backup/templates/cronjob.yaml]
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: AWS_ACCESS_KEY_ID
+            valueFrom:
+              secretKeyRef: { name: RELEASE-NAME-backup-secret, key: AWS_ACCESS_KEY_ID }
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: RESTIC_PASSWORD
+            valueFrom:
+              secretKeyRef: { name: RELEASE-NAME-backup-secret, key: RESTIC_PASSWORD }
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: RESTIC_REPOSITORY
+            value: "s3:/"
+
+  - it: retention flags forwarded to restic forget
+    set:
+      backup:
+        enabled: true
+        s3: { endpoint: "https://s3.example.com", bucket: "mairie360-staging", region: "fr-par" }
+        retention: { keepDaily: 14, keepWeekly: 8, keepMonthly: 12 }
+    templates: [charts/backup/templates/cronjob.yaml]
+    asserts:
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].args[0]
+          pattern: '--keep-daily 14'
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].args[0]
+          pattern: '--keep-weekly 8'
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].args[0]
+          pattern: '--keep-monthly 12'
+
+  - it: the restore Job is off by default and carries no Argo CD hook
+    set:
+      backup:
+        enabled: true
+        s3: { endpoint: "https://s3.example.com", bucket: "mairie360-staging", region: "fr-par" }
+    templates: [charts/backup/templates/restore-job.yaml]
+    asserts:
+      - hasDocuments: { count: 0 }
+
+  - it: the restore Job requires an explicit snapshot id
+    set:
+      backup:
+        enabled: true
+        s3: { endpoint: "https://s3.example.com", bucket: "mairie360-staging", region: "fr-par" }
+        restore: { enabled: true, snapshotId: "", confirmDatabase: "db" }
+    templates: [charts/backup/templates/restore-job.yaml]
+    asserts:
+      - failedTemplate:
+          errorPattern: "backup.restore.snapshotId is required"
+
+  - it: the restore Job replaces schema public with the chosen snapshot
+    set:
+      backup:
+        enabled: true
+        s3: { endpoint: "https://s3.example.com", bucket: "mairie360-staging", region: "fr-par" }
+        restore: { enabled: true, snapshotId: "abcd1234", confirmDatabase: "db" }
+    templates: [charts/backup/templates/restore-job.yaml]
+    asserts:
+      - equal:
+          path: metadata.name
+          value: RELEASE-NAME-backup-restore
+      - notExists:
+          path: metadata.annotations["argocd.argoproj.io/hook"]
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[0]
+          pattern: 'restic dump --host "\$PGDATABASE" "\$SNAPSHOT_ID"'
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[0]
+          pattern: 'DROP SCHEMA public CASCADE; CREATE SCHEMA public AUTHORIZATION pg_database_owner;'
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[0]
+          pattern: 'restic dump --host "\$PGDATABASE" "\$SNAPSHOT_ID" "\${PGDATABASE}.dump" \| pg_restore --no-owner -f -'
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[0]
+          pattern: 'pg_restore .*--clean'
+
+  - it: "MAIR-814: the backup Job dumps the Mairie360 database only, no Keycloak dump"
+    set:
+      backup:
+        enabled: true
+        s3: { endpoint: "https://s3.example.com", bucket: "mairie360-staging", region: "fr-par" }
+    templates: [charts/backup/templates/cronjob.yaml]
+    asserts:
+      - notMatchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].args[0]
+          pattern: '(?i)keycloak'
+      - notContains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].env
+          content:
+            name: BACKUP_KEYCLOAK
+            value: "true"
+
+  # The database NetworkPolicy's admission of the backup component is covered
+  # by tests/network_policy_test.yaml, alongside the rest of the
+  # ingress/fronts/bffs/apis/data chain it asserts on.
+
+  - it: "MAIR-414: the backup runs as uid 70 on a read-only root filesystem, restic from its pinned image"
+    templates: [charts/backup/templates/cronjob.yaml]
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.securityContext.runAsUser
+          value: 70
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem
+          value: true
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.initContainers[0].image
+          value: restic/restic:0.20.0
+      - notMatchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].args[0]
+          pattern: 'apk add'
+      - notMatchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].image
+          pattern: ':\d+-alpine$'
+
+  - it: "MAIR-414, MAIR-240: the restore is all-or-nothing, COMMIT only when pg_restore finished"
+    set:
+      backup:
+        restore: { enabled: true, snapshotId: "abcd1234", confirmDatabase: "db" }
+    templates: [charts/backup/templates/restore-job.yaml]
+    asserts:
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[0]
+          pattern: "BEGIN; DROP SCHEMA public CASCADE"
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[0]
+          pattern: "pg_restore --no-owner -f - \\\\\n(.|\n)*echo 'COMMIT;'"
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[0]
+          pattern: 'psql -q -v ON_ERROR_STOP=1'
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[0]
+          pattern: 'set -euo pipefail'
+      - equal:
+          path: spec.template.spec.securityContext.runAsUser
+          value: 70
+
+  # --- MAIR-240: a restore cannot be started by mistake ----------------------
+  - it: "MAIR-240: latest is refused, an exact snapshot id is required"
+    set:
+      backup:
+        enabled: true
+        s3: { endpoint: "https://s3.example.com", bucket: "mairie360-staging", region: "fr-par" }
+        restore: { enabled: true, snapshotId: "latest", confirmDatabase: "db" }
+    templates: [charts/backup/templates/restore-job.yaml]
+    asserts:
+      - failedTemplate:
+          errorPattern: "exact snapshot id, not latest"
+
+  - it: "MAIR-240: no snapshot id is refused"
+    set:
+      backup:
+        enabled: true
+        s3: { endpoint: "https://s3.example.com", bucket: "mairie360-staging", region: "fr-par" }
+        restore: { enabled: true, snapshotId: "", confirmDatabase: "db" }
+    templates: [charts/backup/templates/restore-job.yaml]
+    asserts:
+      - failedTemplate:
+          errorPattern: "exact snapshot id, not latest"
+
+  - it: "MAIR-240: confirmDatabase is required"
+    set:
+      backup:
+        enabled: true
+        s3: { endpoint: "https://s3.example.com", bucket: "mairie360-staging", region: "fr-par" }
+        restore: { enabled: true, snapshotId: "abcd1234" }
+    templates: [charts/backup/templates/restore-job.yaml]
+    asserts:
+      - failedTemplate:
+          errorPattern: "backup.restore.confirmDatabase is required"
+
+  - it: "restic 0.20: the Job checks the snapshot's own host, never `snapshots --host <id>`"
+    # restic ignores --host once an id is given (0.18 warned, 0.20 fails), so
+    # the host has to be read from the snapshot itself.
+    set:
+      backup:
+        enabled: true
+        s3: { endpoint: "https://s3.example.com", bucket: "mairie360-staging", region: "fr-par" }
+        restore: { enabled: true, snapshotId: "abcd1234", confirmDatabase: "mairie_db_dev" }
+    templates: [charts/backup/templates/restore-job.yaml]
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[0]
+          pattern: 'restic snapshots --host "\$PGDATABASE" "\$SNAPSHOT_ID"'
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[0]
+          pattern: 'restic snapshots --json "\$SNAPSHOT_ID"(.|\n)*"hostname\\":\\"\$PGDATABASE(.|\n)*REFUSED: snapshot \$SNAPSHOT_ID was not taken from(.|\n)*pg_restore --list'
+
+  - it: "MAIR-240: the Job checks everything before it touches the database"
+    set:
+      backup:
+        enabled: true
+        s3: { endpoint: "https://s3.example.com", bucket: "mairie360-staging", region: "fr-par" }
+        restore: { enabled: true, snapshotId: "abcd1234", confirmDatabase: "mairie_db_dev" }
+    templates: [charts/backup/templates/restore-job.yaml]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: { name: CONFIRM_DATABASE, value: mairie_db_dev }
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: { name: SNAPSHOT_ID, value: abcd1234 }
+      # order: confirmation, snapshot check, archive check, safety backup, restore
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[0]
+          pattern: 'REFUSED(.|\n)*restic snapshots --json "\$SNAPSHOT_ID"(.|\n)*REFUSED: snapshot(.|\n)*pg_restore --list(.|\n)*--tag pre-restore(.|\n)*DROP SCHEMA public CASCADE'
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[0]
+          pattern: 'CREATE SCHEMA public AUTHORIZATION pg_database_owner; GRANT USAGE ON SCHEMA public TO PUBLIC;'
+      - matchRegex:
+          path: spec.template.spec.containers[0].args[0]
+          pattern: "restored users table is empty(.|\n)*echo 'COMMIT;'"

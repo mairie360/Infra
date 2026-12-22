@@ -1,0 +1,111 @@
+# APIs subchart: one Deployment + one Service per entry of `instances`.
+# The values below are defaults; each environment overrides
+# `instances.<name>.image.tag` (which is what argocd-image-updater does).
+
+# Default resources, overridable per instance (`instances.<name>.resources`).
+resources:
+  requests: { memory: "64Mi", cpu: "50m" }
+  limits:   { memory: "256Mi", cpu: "500m" }
+
+# Container hardening (MAIR-229). Every pod runs as a fixed non-root uid/gid:
+# 65532 is `nonroot` of gcr.io/distroless (the API images move to the
+# `:nonroot` base, whose files are owned by that uid).
+# A numeric runAsUser is what lets `runAsNonRoot: true` pass the kubelet check
+# even on an image whose Dockerfile declares no numeric USER.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  # The Rust binaries write nothing to disk; /tmp stays writable just in case.
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  capabilities:
+    drop: ["ALL"]
+  seccompProfile:
+    type: RuntimeDefault
+
+# No workload calls the Kubernetes API: do not mount the namespace's
+# default ServiceAccount token into the pods.
+automountServiceAccountToken: false
+
+# Writable emptyDir volumes mounted over the read-only root filesystem.
+writableDirs:
+  - name: tmp
+    mountPath: /tmp
+    sizeLimit: 64Mi
+
+# Update strategy. maxSurge=0 avoids doubling the RAM on a small VM but
+# causes a short outage on every rollout with replicaCount=1.
+strategy:
+  maxSurge: 0
+  maxUnavailable: 1
+
+# Postgres pool of each API process (MAIR-565, API_lib `DbPoolConfig`),
+# rendered as DB_POOL_MIN_CONNECTIONS / DB_POOL_MAX_CONNECTIONS /
+# DB_POOL_IDLE_TIMEOUT_SECS. These are the lib's defaults; each environment
+# sets its own (`APIs.dbPool`), one API may override a key
+# (`instances.<name>.dbPool`). minConnections stay open even after a pause.
+# Keep sum(replicas x maxConnections) of all APIs about 10 below
+# database.postgresql.maxConnections, set per environment.
+dbPool:
+  minConnections: 1
+  maxConnections: 10
+  idleTimeoutSecs: 600
+
+# Per-user rate limit of the business APIs (API_lib `rate_limit_middleware`),
+# rendered as RATE_LIMIT_PER_SECOND / RATE_LIMIT_BURST for the APIs listed in
+# `rateLimitInstances`. These are the lib's defaults; `rateLimit.perInstance.<name>`
+# or `instances.<name>.rateLimit` override a key for one API (per second 0 turns
+# the limiter off). `trustForwarded` (RATE_LIMIT_TRUST_FORWARDED, unset by default) is only
+# for an API reached by anonymous callers through exactly one trusted proxy. Counters live in memory, per pod: with n replicas a user may
+# send up to n times the budget.
+rateLimitInstances: ["project-api", "calendar-api", "message-api", "elearning-api"]
+rateLimit:
+  perSecond: 20
+  burst: 50
+  perInstance:
+    elearning-api: { perSecond: 50, burst: 100 }
+
+# Refuse session tokens without a `sid` claim (JWT_REQUIRE_SESSION, API_lib): such a
+# token cannot be revoked. Off by default so that test stacks keep their hand-forged
+# tokens; staging and prod turn it on.
+requireSession: false
+
+# Environment variables shared by every API (on top of the ones the chart
+# injects: DB_*, DB_POOL_*, REDIS_*, JWT_PUBLIC_KEY).
+commonEnv:
+  - name: JWT_TIMEOUT
+    value: "3600"
+  - name: TOKIO_WORKER_THREADS
+    value: "2"
+
+# An instance's `env` goes through `tpl`, so it may contain
+#   value: "http://{{ .Release.Name }}-core-api:3000"
+# Set per environment (clusters/<cluster>/instances/<env>/values.yaml):
+#   instances:
+#     core-api:
+#       enabled: true
+#       image: { repository: ghcr.io/mairie360/core-api, tag: "dev-abc1234" }
+#       replicaCount: 1
+#       resources: {}          # optional, defaults to `resources` above
+#       dbPool: {}             # optional, key by key over `dbPool` above
+#       rateLimit: {}          # optional, key by key over `rateLimit` above (business APIs)
+#       env: []                # optional, goes through tpl
+instances: {}
+
+# Init container that holds each API until Postgres accepts connections
+# (pg_isready on the <release>-database service). Same pinned image as the
+# liquibase job's wait-for-db, bumped by Renovate.
+waitForDb:
+  enabled: true
+  image:
+    repository: postgres
+    tag: "18.7-alpine"
+  resources:
+    requests: { memory: "16Mi", cpu: "10m" }
+    limits:   { memory: "64Mi", cpu: "100m" }

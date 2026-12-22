@@ -1,0 +1,86 @@
+# =============================================================================
+# Overlay for the "real images" mode: `INSTANCE=dev tests/e2e/run.sh`.
+#
+# Applied ON TOP of clusters/<org>/instances/<env>/values.yaml, so the test
+# deploys the images, ports and per-instance env vars of a real instance and
+# nothing else changes. The apps must therefore start, pass their own
+# /health probes and reach Postgres, Redis and each other with the
+# environment the chart gives them — which is what a placeholder image can
+# never prove.
+#
+# This file only overrides what cannot work on a throwaway cluster:
+# credentials (no SealedSecret controller here), the storage class, the
+# GHCR pull secret, and the domain / ingress controller / issuer (Traefik and
+# Pebble, see run.sh).
+# =============================================================================
+
+global:
+  # MAIR-680: required since JWT_SECRET is gone. Public half of a key pair
+  # generated for e2e only; its private half was thrown away (nothing signs).
+  jwt:
+    publicKey: |
+      -----BEGIN PUBLIC KEY-----
+      MCowBQYDK2VwAyEA3mlSss0OXmrR0w5uY/dRfJJLujfJCfXesLPO2+zOnUc=
+      -----END PUBLIC KEY-----
+  # Public images: no ghcr-secret exists in this cluster.
+  imagePullSecret: ""
+  # The e2e cluster runs Traefik and resolves *.e2e.invalid to it; the
+  # ingress test needs the fronts there, whatever the instance says.
+  domain: "e2e.invalid"
+  ingressController: "traefik"
+  # Every secret is created here: no instance waits for a re-seal.
+  unsealedInstances: []
+
+ingress:
+  clusterIssuer: "e2e-pebble"
+
+secrets:
+  create: true
+  # Placeholders: app-secrets requires the S3 pair when create=true.
+  s3AccessKey: "e2e-s3-access-not-a-secret"
+  s3SecretKey: "e2e-s3-secret-not-a-secret"
+  # The service token of auth-api and mairie360-api (at least 32 characters).
+  internalApiToken: "e2e-internal-api-token-not-a-secret-000"
+
+database:
+  secret:
+    create: true
+  env:
+    POSTGRES_PASSWORD: "e2e-postgres"
+  rolePasswords:
+    core-api: "e2e-core-api"
+    project-api: "e2e-project-api"
+    calendar-api: "e2e-calendar-api"
+    message-api: "e2e-message-api"
+    elearning-api: "e2e-elearning-api"
+    mairie360-api: "e2e-mairie360-api"
+    auth-api: "e2e-auth-api"
+  persistence:
+    size: "1Gi"
+    # The instances ask for k3s's "local-path"; Kind's provisioner is "standard".
+    storageClass: ""
+
+# The throwaway database secret has no ADMIN_*: keep the template admin.
+liquibase:
+  adminAccount:
+    required: false
+
+redis:
+  secret:
+    create: true
+  password: "e2e-redis-admin"
+  rolePasswords:
+    core-api: "e2e-core-api"
+    project-api: "e2e-project-api"
+    calendar-api: "e2e-calendar-api"
+    message-api: "e2e-message-api"
+    elearning-api: "e2e-elearning-api"
+    auth-api: "e2e-auth-api"
+    mairie360-api: "e2e-mairie360-api"
+    user-bff: "e2e-user-bff"
+    project-bff: "e2e-project-bff"
+    calendar-bff: "e2e-calendar-bff"
+    message-bff: "e2e-message-bff"
+    dashboard-bff: "e2e-dashboard-bff"
+    settings-bff: "e2e-settings-bff"
+    elearning-bff: "e2e-elearning-bff"

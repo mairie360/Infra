@@ -1,0 +1,199 @@
+{{- if .Values.statefulset.enabled }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "database.fullname" . }}
+  labels:
+    {{- include "database.labels" . | nindent 4 }}
+  annotations:
+    # Couche de données : première à démarrer.
+    argocd.argoproj.io/sync-wave: "0"
+spec:
+  serviceName: {{ include "database.fullname" . }}-hl
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "database.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "database.podLabels" . | nindent 8 }}
+      {{- if include "mairie360.dbTls" . }}
+      annotations:
+        checksum/hba: {{ include (print $.Template.BasePath "/tls.yaml") . | sha256sum }}
+      {{- end }}
+    spec:
+      # MAIR-1430 (SEC-034): no Kubernetes API token in the data pods.
+      automountServiceAccountToken: false
+      {{- with .Values.global.imagePullSecret }}
+      imagePullSecrets:
+        - name: {{ . }}
+      {{- end }}
+      securityContext:
+        fsGroup: 999
+      {{- if .Values.initChown.enabled }}
+      initContainers:
+        - name: init-permissions
+          image: "{{ .Values.initChown.image.repository }}:{{ .Values.initChown.image.tag }}"
+          imagePullPolicy: IfNotPresent
+          # Root only for the chown (MAIR-414): no other capability, read-only
+          # root filesystem, and nothing to do once the volume is owned.
+          command:
+            - sh
+            - -c
+            - '[ "$(stat -c %u:%g /var/lib/postgresql)" = "999:999" ] || chown -R 999:999 /var/lib/postgresql'
+          securityContext:
+            runAsUser: 0
+            runAsNonRoot: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["CHOWN", "DAC_READ_SEARCH"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+      {{- end }}
+      containers:
+        - name: database
+          image: "{{ .Values.image.repository }}:{{ required "database.image.tag est obligatoire (pas de :latest)" .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - "-c"
+            - "max_connections={{ .Values.postgresql.maxConnections }}"
+            - "-c"
+            - "shared_buffers={{ .Values.postgresql.sharedBuffers }}"
+            - "-c"
+            - "work_mem={{ .Values.postgresql.workMem }}"
+            {{- if include "mairie360.dbTls" . }}
+            # TLS only from the pods (pg_hba of the ConfigMap), TLS 1.2 or later.
+            - "-c"
+            - "ssl=on"
+            - "-c"
+            - "ssl_cert_file=/etc/postgresql/tls/tls.crt"
+            - "-c"
+            - "ssl_key_file=/etc/postgresql/tls/tls.key"
+            - "-c"
+            - "ssl_min_protocol_version=TLSv1.2"
+            - "-c"
+            - "hba_file=/etc/postgresql/hba/pg_hba.conf"
+            {{- end }}
+          securityContext:
+            runAsUser: 999
+            runAsGroup: 999
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            # Une seule source de vérité : le Secret. Jamais les values.
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "database.secretName" . }}
+                  key: POSTGRES_USER
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "database.secretName" . }}
+                  key: POSTGRES_PASSWORD
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "database.secretName" . }}
+                  key: POSTGRES_DB
+          # Crash recovery (WAL replay after an unclean stop) can take minutes:
+          # the startup probe gives Postgres up to 5 minutes before the
+          # liveness probe may kill it. pg_isready also waits for its
+          # connection, so 1 s timeouts killed a merely slow server.
+          startupProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -h 127.0.0.1"]
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -h 127.0.0.1"]
+            periodSeconds: 10
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "pg_isready -U \"$POSTGRES_USER\" -d \"$POSTGRES_DB\" -h 127.0.0.1"]
+            periodSeconds: 20
+            timeoutSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+              subPath: postgres-data
+            {{- if include "mairie360.dbTls" . }}
+            - { name: tls, mountPath: /etc/postgresql/tls, readOnly: true }
+            - { name: hba, mountPath: /etc/postgresql/hba, readOnly: true }
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+        {{- if include "mairie360.dbTls" . }}
+        # Postgres reads its certificate at start and on reload only: reload
+        # it when cert-manager renews the Secret (the kubelet updates the
+        # files in place), or the old one is served until it expires.
+        - name: tls-reload
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sh", "-c"]
+          args:
+            - |
+              last=$(cat /etc/postgresql/tls/tls.crt | md5sum)
+              while sleep {{ .Values.tlsReload.intervalSeconds }}; do
+                now=$(cat /etc/postgresql/tls/tls.crt | md5sum)
+                if [ "$now" != "$last" ] && psql -h 127.0.0.1 -U postgres -d postgres -Atqc 'SELECT pg_reload_conf()'; then
+                  echo "certificate renewed, configuration reloaded"; last=$now
+                fi
+              done
+          securityContext:
+            runAsUser: 999
+            runAsGroup: 999
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - { name: tls, mountPath: /etc/postgresql/tls, readOnly: true }
+          resources:
+            {{- toYaml .Values.tlsReload.resources | nindent 12 }}
+      volumes:
+        # Root-owned, group 999 (fsGroup), 0640: the only modes Postgres
+        # accepts for a key it does not own.
+        - name: tls
+          secret:
+            secretName: {{ include "mairie360.dbTlsSecret" . }}
+            defaultMode: 0640
+            items:
+              - { key: tls.crt, path: tls.crt }
+              - { key: tls.key, path: tls.key }
+        - name: hba
+          configMap:
+            name: {{ include "database.fullname" . }}-hba
+        {{- end }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - {{ .Values.persistence.accessMode | default "ReadWriteOnce" }}
+        {{- with .Values.persistence.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size | default "1Gi" }}
+{{- end }}

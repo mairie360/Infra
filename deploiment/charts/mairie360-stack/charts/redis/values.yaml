@@ -1,0 +1,93 @@
+# redis subchart: a single instance.
+#
+# WARNING: replicaCount > 1 does NOT give a replicated Redis but N independent
+# Redis behind one Service. Keep it at 1.
+
+enabled: true
+replicaCount: 1
+
+image:
+  repository: redis
+  tag: "8.12-alpine"
+  pullPolicy: IfNotPresent
+
+# Secret <release>-redis.
+#   redis-password  -> compte "admin" (ACL, utilisé par les probes et `helm test`)
+#   <role>-password -> one ACL account per API, roles = keys of
+#                       global.apis.instances (no BFF account, MAIR-414)
+# create: true  -> créé depuis `password` / `rolePasswords` (cluster local UNIQUEMENT)
+# create: false -> fourni par un SealedSecret
+secret:
+  create: false
+password: ""
+rolePasswords: {}
+
+# ACL commands granted to every role, limited to what API_lib actually uses:
+# its cache-aside (get, set, del, exists, expire) and the atomic counters of
+# the authentication API's rate limits and second-factor attempts (INCR then
+# TTL on one key, MAIR-1290). The `default` account is disabled (see
+# templates/configmap.yaml: entrypoint.sh).
+aclCommands: ["get", "set", "del", "exists", "expire", "incr", "ttl"]
+
+# Roles that also get Redis pub/sub on their own channels (`&<role>:*`) with
+# PUBLISH and SUBSCRIBE (MAIR-394). Message API relays its SSE chat events on
+# `message-api:sse:chat-events` so that every replica notifies the streams it
+# holds. No other role may read or write those channels.
+# mairie360-api relays them on `<prefix>:sse:chat-events` (the prefix
+# of global.auth.redisKeyPrefix: `&<prefix>:*`).
+pubSubRoles: ["message-api", "mairie360-api"]
+
+# Shared JWT revocation list (MAIR-264). Core API writes one key per revoked
+# session, `revoked:<sid>` (SET + EXPIRE, TTL = remaining JWT lifetime), and
+# every API checks it (EXISTS) through API_lib before accepting a token.
+# The key is used exactly as written: API_lib does not prefix it with the role.
+#   - writerRoles: read + write on keyPattern (next to their own <role>:*);
+#   - every other API role (global.apis.instances): read-only, Redis 7 key
+#     permission `%R~<keyPattern>`;
+revokedTokens:
+  keyPattern: "revoked:*"
+  # auth-api (logout, refresh) and mairie360-api (session revocation) write it
+  # in the merged platform.
+  writerRoles: ["core-api", "auth-api", "mairie360-api"]
+
+# Session states (`session:<sid>`): Core publishes the state of every session
+# it issues a JWT for (hash of the active JWT, user, IP, active/revoked) and
+# refuses to hand out a JWT it could not publish. API_lib checks every session
+# JWT against it and, when the key is missing, writes the state it read from
+# the database with SET NX (never over a `revoked` state). Like
+# `revoked:*`, the key is not prefixed by the role, so every API role (and
+# compliance-api) gets read-write on keyPattern; the BFFs get nothing.
+# An empty keyPattern removes the grant.
+sessionStates:
+  keyPattern: "session:*"
+
+# Persistence of /data. false = emptyDir: data survives a container restart
+# (with config.appendonly) but not a new pod (config change, node reboot).
+# true = a PVC, which also keeps the revocation list across new pods.
+persistence:
+  enabled: false
+  size: 1Gi
+  storageClass: ""
+
+config:
+  maxmemory: "256mb"
+  # noeviction (MAIR-264): Redis now holds the JWT revocation list, and an
+  # evicted `revoked:<sid>` key means a revoked token is accepted again by
+  # every API but Core. Every other policy can drop it before its TTL:
+  #   - allkeys-lru/lfu/random evict any key, revoked ones included;
+  #   - volatile-* only evict keys WITH a TTL, and today the revocation keys
+  #     are the only keys with one (Core's cache `sessions:<id>` and its
+  #     forgot-password / first-connection tokens have none), so they
+  #     would be the very first to go.
+  # With noeviction a full Redis refuses writes (OOM error) instead: Core's
+  # writes fail loudly, the cache-aside degrades to Postgres, nothing is
+  # silently forgotten. Keys are tiny (~100 bytes), so 256mb is far from
+  # full; watch `used_memory` rather than trade correctness for it.
+  maxmemoryPolicy: "noeviction"
+  # AOF in /data (emptyDir, or the PVC when persistence.enabled): the
+  # revocation list survives a Redis container restart (crash, OOM kill).
+  appendonly: true
+
+resources:
+  requests: { memory: "64Mi", cpu: "50m" }
+  limits:   { memory: "320Mi", cpu: "500m" }

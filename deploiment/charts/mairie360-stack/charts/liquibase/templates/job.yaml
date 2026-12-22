@@ -1,0 +1,203 @@
+{{- if and .Values.testAccounts.enabled .Values.testAccounts.forbidden }}
+{{- fail "liquibase.testAccounts.enabled is forbidden on this instance: the external attack campaign test accounts never exist in prod" }}
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  # Nom STABLE. L'ancien suffixe horodaté rendait l'application ArgoCD
+  # perpétuellement OutOfSync et relançait les migrations en boucle.
+  name: {{ include "liquibase.fullname" . }}
+  labels:
+    {{- include "liquibase.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/hook: Sync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+    argocd.argoproj.io/sync-wave: "1"
+spec:
+  backoffLimit: {{ .Values.backoffLimit }}
+  ttlSecondsAfterFinished: {{ .Values.ttlSecondsAfterFinished }}
+  template:
+    metadata:
+      labels:
+        {{- include "liquibase.labels" . | nindent 8 }}
+    spec:
+      restartPolicy: OnFailure
+      automountServiceAccountToken: false
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.global.imagePullSecret }}
+      imagePullSecrets:
+        - name: {{ . }}
+      {{- end }}
+      initContainers:
+        - name: wait-for-db
+          image: "{{ .Values.waitImage.repository }}:{{ .Values.waitImage.tag }}"
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          env:
+            - name: DB_HOST
+              value: {{ printf "%s-database" .Release.Name | quote }}
+            - name: DB_PORT
+              value: {{ .Values.db.port | quote }}
+            - name: PGUSER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "liquibase.dbSecretName" . }}
+                  key: POSTGRES_USER
+          command:
+            - sh
+            - -c
+            - |
+              until pg_isready -h "$DB_HOST" -p "$DB_PORT" -U "$PGUSER"; do
+                echo "Waiting for DB..."; sleep 2
+              done
+      containers:
+        - name: liquibase
+          image: "{{ .Values.image.repository }}:{{ required "liquibase.image.tag est obligatoire (pas de :latest)" .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          workingDir: /migrations
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+            {{- with (include "mairie360.dbTlsVolumeMount" . | trim) }}{{ . | nindent 12 }}{{- end }}
+          env:
+            # No usage report to liquibase.com from inside the cluster.
+            - name: LIQUIBASE_ANALYTICS_ENABLED
+              value: "false"
+            {{- $url := printf "jdbc:postgresql://%s-database:%s/%s" .Release.Name (toString .Values.db.port) .Values.db.name }}
+            {{- with include "mairie360.dbTlsUrlParams" . }}
+            {{- $url = printf "%s?%s" $url . }}
+            {{- end }}
+            - name: LIQUIBASE_COMMAND_URL
+              value: {{ $url | quote }}
+            - name: LIQUIBASE_COMMAND_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "liquibase.dbSecretName" . }}
+                  key: POSTGRES_USER
+            - name: LIQUIBASE_COMMAND_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "liquibase.dbSecretName" . }}
+                  key: POSTGRES_PASSWORD
+            - name: LIQUIBASE_SEARCH_PATH
+              value: "/migrations"
+            {{- $g := .Values.global | default dict }}
+            {{- $complianceOn := ($g.compliance | default dict).enabled }}
+            {{- $roles := ($g.database | default dict).roles | default list }}
+            {{- if $complianceOn }}
+            {{- $roles = append $roles "compliance-api" }}
+            {{- end }}
+            {{- /* Login roles of the exporter and the retention CronJob. Without
+            them the changelog creates both NOLOGIN. */}}
+            {{- if include "mairie360.maintenanceRoles" . }}
+            {{- $roles = concat $roles (list "metrics-exporter" "retention-job") }}
+            {{- end }}
+            {{- $unsealed := $g.unsealedInstances | default list }}
+            {{- range $role := $roles }}
+            - name: {{ include "liquibase.rolePasswordKey" $role }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "liquibase.dbSecretName" $ }}
+                  key: {{ include "liquibase.rolePasswordKey" $role }}
+                  {{- if has $role $unsealed }}
+                  optional: true
+                  {{- end }}
+            {{- end }}
+            # MAIR-170: the admin account (users.id = 1) e-mail/password.
+            # MAIR-414: required unless adminAccount.required is false (e2e,
+            # local): without them the changelog seeds the template admin
+            # account, whose credentials are public.
+            {{- $optional := not .Values.adminAccount.required }}
+            - name: ADMIN_EMAIL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "liquibase.dbSecretName" . }}
+                  key: ADMIN_EMAIL
+                  {{- if $optional }}
+                  optional: true
+                  {{- end }}
+            - name: ADMIN_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "liquibase.dbSecretName" . }}
+                  key: ADMIN_PASSWORD
+                  {{- if $optional }}
+                  optional: true
+                  {{- end }}
+            {{- if .Values.testAccounts.enabled }}
+            # Test accounts of the external attack campaigns (dev and staging).
+            - name: TEST_ACCOUNTS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "liquibase.dbSecretName" . }}
+                  key: TEST_ACCOUNTS_PASSWORD
+                  optional: true
+            {{- end }}
+          # Per-role passwords are passed as Liquibase changelog parameters
+          # (-D<role>_password) so the changelog can CREATE ROLE ... PASSWORD
+          # :role_password without the values ever appearing in the chart.
+          # Needs a shell because changelog params interpolate env vars;
+          # the image's entrypoint only forwards args to the liquibase binary.
+          # The -D parameters must come AFTER the command: Liquibase 5 rejects
+          # them before it ("Unexpected argument(s)").
+          command: ["sh", "-c"]
+          args:
+            - |
+              {{- if .Values.adminAccount.required }}
+              # MAIR-414: a key present but empty passes the secretKeyRef, and
+              # a plaintext password breaks chk_users_password_hashed halfway
+              # through the migration: refuse both before touching the schema.
+              [ -n "$ADMIN_EMAIL" ] || { echo "ADMIN_EMAIL is empty in the database secret: re-run scripts/seal-secrets.sh with ADMIN_EMAIL" >&2; exit 1; }
+              case "$ADMIN_PASSWORD" in
+                '$argon2id$'*) ;;
+                *) echo "ADMIN_PASSWORD is not an argon2id hash: re-run scripts/seal-secrets.sh (MAIR-414)" >&2; exit 1 ;;
+              esac
+              {{- end }}
+              {{- if not $complianceOn }}
+              # MAIR-498: the Database changelog (v3.0.1+) creates the
+              # compliance_api role on every instance. Until the compliance
+              # service is enabled here, its password is random and thrown
+              # away at each run: the role exists but nobody can log in.
+              COMPLIANCE_API_PASSWORD="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+              {{- end }}
+              {{- if .Values.testAccounts.enabled }}
+              # An unsealed key only skips the test accounts; a plaintext one
+              # would be refused by the seed halfway through the migration.
+              case "$TEST_ACCOUNTS_PASSWORD" in
+                '$argon2id$'*) ;;
+                '') echo "TEST_ACCOUNTS_PASSWORD is not sealed: the test accounts are not seeded (scripts/seal-secrets.sh)" >&2 ;;
+                *) echo "TEST_ACCOUNTS_PASSWORD is not an argon2id hash: re-run scripts/seal-secrets.sh" >&2; exit 1 ;;
+              esac
+              {{- end }}
+              {{- range $role := $roles }}
+              {{- if has $role $unsealed }}
+              # {{ $role }} was added after this instance was sealed
+              # (global.unsealedInstances): until scripts/seal-secrets.sh seals
+              # its password, the role gets a random one, thrown away like the
+              # compliance_api one above, so the migration does not stop.
+              : "${{ "{" }}{{ include "liquibase.rolePasswordKey" $role }}:=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'){{ "}" }}"
+              {{- end }}
+              {{- end }}
+              exec liquibase --changelog-file={{ .Values.changelogFile }} update
+                {{- range $role := $roles }} \
+                -D{{ include "liquibase.roleName" $role }}_password="${{ include "liquibase.rolePasswordKey" $role }}"
+                {{- end }}
+                {{- if not $complianceOn }} \
+                -Dcompliance_api_password="$COMPLIANCE_API_PASSWORD"
+                {{- end }} \
+                -Dadmin_email="$ADMIN_EMAIL" \
+                -Dadmin_password="$ADMIN_PASSWORD"
+                {{- if .Values.testAccounts.enabled }} \
+                -Dtest_accounts_password="$TEST_ACCOUNTS_PASSWORD"
+                {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: tmp
+          emptyDir: { sizeLimit: 256Mi }
+        {{- with (include "mairie360.dbTlsVolume" . | trim) }}{{ . | nindent 8 }}{{- end }}

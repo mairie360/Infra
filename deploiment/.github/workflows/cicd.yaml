@@ -1,0 +1,250 @@
+name: Helm CI/CD
+
+on:
+  push:
+    # staging: argocd-image-updater commits its image tags there (MAIR-444).
+    branches: [ main, develop, staging ]
+  pull_request:
+  # Called by promote.yaml to re-run every check on the exact commit that is
+  # about to reach staging or prod.
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to validate (default is the triggering ref)
+        type: string
+        default: ""
+
+# Read-only token for every job: none of them writes to the repository, its
+# pull requests or a registry.
+permissions:
+  contents: read
+
+jobs:
+  # Blocks any new commit that adds a secret (MAIR-677: a GHCR PAT stayed
+  # readable in this public repo's history). Rules: .gitleaks.toml, which only
+  # lets SealedSecret ciphertext through.
+  # Skipped when promote.yaml calls this workflow: a promotion only
+  # fast-forwards to a commit already on main, which this job scanned on push,
+  # and the shared action scans the caller's GITHUB_SHA, not `inputs.ref`.
+  secret-scan:
+    name: Secret scan (Gitleaks)
+    if: ${{ inputs.ref == '' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Run Gitleaks on the new commits
+        uses: mairie360/CICD/actions/security/gitleaks@v5.14.3
+
+  # =========================
+  # 🧱 JOB 1 : Validation & Qualité
+  # =========================
+  helm-validation:
+    name: Lint & Template Validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Setup Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+        with:
+          version: v4.3.3
+
+      - name: Helm dependency build
+        run: helm dependency build ./charts/mairie360-stack
+
+      - name: Helm lint
+        # Les subcharts (APIs/BFFs/Fronts) ne sont pas autonomes : ils dépendent
+        # des valeurs `global.*` fournies par l'umbrella. On lint donc l'umbrella,
+        # le rendu par env ci-dessous valide les subcharts avec de vraies valeurs.
+        run: helm lint ./charts/mairie360-stack
+
+      # Render every instance and validate it against the Kubernetes schemas.
+      # CiliumNetworkPolicy comes from the datreeio CRDs-catalog (MAIR-541).
+      # Every instance is rendered with both ingress controllers (MAIR-260),
+      # so a switch to Traefik is validated before it happens; the Traefik
+      # Middleware and the Argo CD AppSets are checked against the
+      # datreeio CRDs-catalog schemas.
+      # The archive is checked against a SHA256 written here before anything is
+      # extracted: a replaced release asset stops the job. A new version changes
+      # the URL and the hash together (hash from the release's CHECKSUMS file).
+      - name: Install kubeconform
+        env:
+          KUBECONFORM_URL: https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz
+          KUBECONFORM_SHA256: 95f14e87aa28c09d5941f11bd024c1d02fdc0303ccaa23f61cef67bc92619d73
+        run: |
+          curl -sSLf -o "$RUNNER_TEMP/kubeconform.tar.gz" "$KUBECONFORM_URL"
+          echo "$KUBECONFORM_SHA256  $RUNNER_TEMP/kubeconform.tar.gz" | sha256sum -c -
+          sudo tar -xzf "$RUNNER_TEMP/kubeconform.tar.gz" -C /usr/local/bin kubeconform
+
+      - name: Render and validate every instance
+        run: |
+          CRDS='https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+          for v in clusters/*/instances/*; do
+            # clusters/_base/<env>.yaml first, like the instances AppSet (MAIR-414).
+            mapfile -t files < <(./scripts/instance-values.sh "$v")
+            args=(); for f in "${files[@]}"; do args+=(-f "$f"); done
+            # MAIR-541: --strict turns the chart warnings into errors, with the
+            # values of each instance (the default values alone prove little).
+            helm lint ./charts/mairie360-stack --strict "${args[@]}"
+            for controller in nginx traefik; do
+              echo "Rendering $v (ingress controller: $controller)"
+              helm template r ./charts/mairie360-stack "${args[@]}" \
+                --set global.ingressController="$controller" \
+                | kubeconform -strict -summary -schema-location default \
+                    -schema-location "$CRDS"
+            done
+          done
+          echo "Validating bootstrap/"
+          kubeconform -strict -summary -schema-location default \
+            -schema-location "$CRDS" bootstrap/appsets bootstrap/cluster-addons bootstrap/platform-app.yaml
+
+      # MAIR-346: the platform app applies bootstrap/appsets/ from `main` to
+      # every machine at once, so versions and values must stay in the
+      # wrapper charts of bootstrap/addons/, read at each machine's own
+      # revision. Render each one, and refuse an instance AppSet that pins a
+      # revision or points at a Helm repository again.
+      - name: Render the bootstrap wrapper charts
+        # bash -eo pipefail: a failed `helm template` must fail the step, not
+        # leave kubeconform validating zero resources.
+        shell: bash
+        run: |
+          CRDS='https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+          for chart in bootstrap/addons/*/; do
+            name=$(basename "$chart")
+            echo "Rendering $chart"
+            ./scripts/addon-deps.sh "$chart"
+            helm lint "$chart"
+            helm template "$name" "$chart" --include-crds \
+              | kubeconform -strict -summary -schema-location default \
+                  -schema-location "$CRDS" -skip CustomResourceDefinition
+          done
+
+      - name: Bootstrap AppSets follow each machine's revision
+        run: ./scripts/check-bootstrap-revisions.sh
+
+      # GDPR decisions of each mairie (compliance/<org>/, MAIR-294) against the
+      # rendered configuration: retention periods, backup retention, external
+      # hosts and egress rules of subprocessors, complete register. A mismatch
+      # fails; decisions not validated by the mairie yet are warnings.
+      - name: Check the GDPR decisions against the configuration
+        run: |
+          python3 -m unittest discover -s tests/compliance -v
+          ./scripts/check-compliance.py
+
+      # Global RGAA rate of the prod fronts (prod gate of Promote) and
+      # the accessible platform release note.
+      - name: Test the platform RGAA rate and release note
+        run: python3 -m unittest discover -s tests/rgaa -v
+
+      # Monthly external attack scenarios (security/external/, workflows
+      # external-recon/auth/access/dast/business.yaml, the DoS aggregator and the campaign orchestrator): parsing, deviations, the
+      # expected lists, JWT forging and the per-scenario verdicts.
+      - name: Test the external attack scenarios
+        run: python3 -m unittest discover -s tests/security -v
+
+      # Jira acceptance tickets moved with the staging / prod branches.
+      - name: Test the Jira recette sync, the prod gate and the feature flags
+        run: |
+          python3 -m unittest discover -s tests/jira -v
+          # Promote runs this workflow on the promoted commit, which can predate MAIR-1457:
+          # a revision without these files has no flag configuration to check.
+          if [ -f tests/jira/n8n_nodes.test.mjs ]; then node --test tests/jira/n8n_nodes.test.mjs; fi
+          if [ -f scripts/recette.py ]; then ./scripts/recette.py check-features; fi
+
+      # MAIR-1362: the collector masks the logs with the patterns Compliance_API
+      # scans for; the chart holds a copy, which must not drift.
+      - name: Check the log masking patterns against Compliance_API
+        # The script reads the URL itself: the file follows main, so there is no
+        # fixed SHA256 to check it against (mair_686 only covers curl downloads).
+        run: ./scripts/check-masking-patterns.py https://raw.githubusercontent.com/mairie360/Compliance_API/main/masking-patterns.yaml
+
+      # Every instance must start before argocd-image-updater's first pass
+      # (MAIR-172): tags follow the image-updater's family for the env and
+      # exist on their registry. skopeo is preinstalled on ubuntu-latest.
+      - name: Check image tags exist
+        run: ./scripts/check-image-tags.sh
+
+      # Release manifests (MAIR-1006): releases/<version>.yaml freezes the
+      # commit of each service repo's main for one platform release. Format,
+      # dev tags, and every sha existing on its repo's main.
+      - name: Check the release manifests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/release-manifest.py check --remote
+
+      # Every Secret (and key) the pods reference is sealed in the instance's
+      # secrets.yaml (MAIR-414). Warnings only here: a secrets.yaml is sealed
+      # on the machine, after the values change that needs it. The Promote
+      # workflow runs the same check as a blocker for staging and prod.
+      - name: Check instance secrets (warning)
+        run: ./scripts/check-instance-secrets.sh --warn
+
+      # Helm 4 verifies plugin signatures and refuses a git source, which
+      # cannot be verified: the version pin is what trusts the plugin here.
+      - name: Helm unit tests
+        env:
+          HELM_UNITTEST_URL: https://github.com/helm-unittest/helm-unittest/releases/download/v0.8.2/helm-unittest-linux-amd64-0.8.2.tgz
+          HELM_UNITTEST_SHA256: 56ab3091e6fa52a7c92ee951def9bed957f295d9ce98483aed404e748d7b3a94
+        run: |
+          # helm-unittest publishes no provenance file, so `helm plugin install
+          # --verify` cannot work: the release archive, which already holds the
+          # binary, is checked against a SHA256 written here, then unpacked in
+          # the plugins directory (its install hook would download the binary
+          # again, unchecked). Hash from the release's helm-unittest-checksum.sha.
+          curl -sSLf -o "$RUNNER_TEMP/helm-unittest.tgz" "$HELM_UNITTEST_URL"
+          echo "$HELM_UNITTEST_SHA256  $RUNNER_TEMP/helm-unittest.tgz" | sha256sum -c -
+          mkdir -p "$(helm env HELM_PLUGINS)/unittest"
+          tar -xzf "$RUNNER_TEMP/helm-unittest.tgz" -C "$(helm env HELM_PLUGINS)/unittest"
+          helm unittest ./charts/mairie360-stack
+
+      # MAIR-541: errors and warnings of shellcheck on every shell script of the
+      # repo (info and style findings are reported by the editor, not blocking).
+      - name: Shellcheck
+        run: |
+          mapfile -t scripts < <(git ls-files '*.sh')
+          shellcheck -x --severity=warning "${scripts[@]}"
+
+      - name: Script tests
+        run: for t in tests/scripts/*_test.sh; do echo "== $t"; "$t" || exit 1; done
+
+  # # =========================
+  # # ⚙️ JOB 2 : Tests Fonctionnels (Matrix)
+  # # =========================
+  # helm-tests:
+  #   name: Functional Tests
+  #   needs: helm-validation
+  #   runs-on: ubuntu-latest
+  #   strategy:
+  #     matrix:
+  #       component: [database, redis, full] # On parallélise pour gagner du temps
+  #   steps:
+  #     - name: Checkout repository
+  #       uses: actions/checkout@v4
+
+  #     - name: Start Minikube
+  #       uses: medyagh/setup-minikube@latest
+  #       with:
+  #         memory: 6g
+  #         cpus: 2
+
+  #     - name: Deploy & Test ${{ matrix.component }}
+  #       run: |
+  #         # Logique simplifiée : on déploie selon le composant de la matrix
+  #         # Utilisation des fichiers de values réels de ton repo
+  #         helm upgrade --install mairie360-${{ matrix.component }} ./charts/mairie360-stack \
+  #           -f ./clusters/local/dev/values.yaml \
+  #           --set ${{ matrix.component }}.enabled=true \
+  #           -n test --create-namespace
+          
+  #         kubectl wait --for=condition=Ready pods --all -n test --timeout=300s
+  #         helm test mairie360-${{ matrix.component }} -n test

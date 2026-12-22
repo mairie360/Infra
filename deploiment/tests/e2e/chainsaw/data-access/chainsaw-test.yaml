@@ -1,0 +1,182 @@
+# Checks the per-service accounts end to end:
+#  - Redis (MAIR-113): the ACL file generated at container start gives each
+#    API/BFF an account restricted to its own key prefix and commands, and
+#    the `default` account is off.
+#  - Postgres (MAIR-114): the role password the chart passes to Liquibase
+#    is the one the API receives, so the API role can log in.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: data-access
+spec:
+  bindings:
+    - name: release
+      value: e2e
+  steps:
+    - name: start the clients
+      try:
+        - apply:
+            file: clients.yaml
+        - wait:
+            apiVersion: v1
+            kind: Pod
+            name: client-redis
+            timeout: 2m
+            for:
+              condition:
+                name: Ready
+        - wait:
+            apiVersion: v1
+            kind: Pod
+            name: client-postgres
+            timeout: 2m
+            for:
+              condition:
+                name: Ready
+
+    - name: redis ACL
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+            content: |
+              set -u
+              kubectl -n "$NAMESPACE" exec client-redis -- sh -c '
+                FAILED=0
+                role() { redis-cli -h "$REDIS_HOST" --user core-api --pass "$ROLE_PASSWORD" --no-auth-warning "$@" 2>&1; }
+                expect() { # <label> <expected substring> <actual output>
+                  case "$3" in
+                    *"$2"*) echo "ok    $1" ;;
+                    *) echo "FAIL  $1: expected \"$2\", got \"$3\""; FAILED=1 ;;
+                  esac
+                }
+                expect "anonymous access is refused" NOAUTH \
+                  "$(redis-cli -h "$REDIS_HOST" get x 2>&1)"
+                expect "wrong password is refused" WRONGPASS \
+                  "$(redis-cli -h "$REDIS_HOST" --user core-api --pass wrong --no-auth-warning ping 2>&1)"
+                expect "role writes its own prefix" OK "$(role set core-api:e2e 1)"
+                expect "role reads its own prefix" 1 "$(role get core-api:e2e)"
+                expect "role cannot touch another prefix" NOPERM "$(role set user-bff:e2e 1)"
+                expect "role cannot run other commands" NOPERM "$(role flushall)"
+                expect "admin account works" PONG \
+                  "$(redis-cli -h "$REDIS_HOST" --user admin --pass "$ADMIN_PASSWORD" --no-auth-warning ping 2>&1)"
+                exit $FAILED
+              '
+            check:
+              ($error): ~
+
+    - name: redis JWT revocation list (MAIR-264)
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+            content: |
+              set -u
+              kubectl -n "$NAMESPACE" exec client-redis -- sh -c '
+                FAILED=0
+                as() { u=$1; p=$2; shift 2; redis-cli -h "$REDIS_HOST" --user "$u" --pass "$p" --no-auth-warning "$@" 2>&1; }
+                expect() { # <label> <expected substring> <actual output>
+                  case "$3" in
+                    *"$2"*) echo "ok    $1" ;;
+                    *) echo "FAIL  $1: expected \"$2\", got \"$3\""; FAILED=1 ;;
+                  esac
+                }
+                expect "core-api writes a revoked session" OK "$(as core-api "$ROLE_PASSWORD" set revoked:e2e-sid 1 EX 60)"
+                expect "project-api sees it (EXISTS)" 1 "$(as project-api "$PROJECT_API_PASSWORD" exists revoked:e2e-sid)"
+                expect "project-api reads it (GET)" 1 "$(as project-api "$PROJECT_API_PASSWORD" get revoked:e2e-sid)"
+                expect "project-api cannot write it" NOPERM "$(as project-api "$PROJECT_API_PASSWORD" set revoked:e2e-sid 0)"
+                expect "project-api cannot delete it" NOPERM "$(as project-api "$PROJECT_API_PASSWORD" del revoked:e2e-sid)"
+                expect "a BFF writes its own prefix (MAIR-531)" OK "$(as user-bff "$USER_BFF_PASSWORD" set user-bff:e2e 1 EX 60)"
+                expect "a BFF cannot read the revocation list" NOPERM "$(as user-bff "$USER_BFF_PASSWORD" exists revoked:e2e-sid)"
+                expect "a BFF cannot touch an API prefix" NOPERM "$(as user-bff "$USER_BFF_PASSWORD" get core-api:e2e)"
+                expect "REDIS_URL built like the APIs chart authenticates" 1 "$(redis-cli -u "$REDIS_URL" --no-auth-warning exists revoked:e2e-sid 2>&1)"
+                expect "Redis never evicts" noeviction "$(as admin "$ADMIN_PASSWORD" config get maxmemory-policy)"
+                exit $FAILED
+              '
+            check:
+              ($error): ~
+
+    - name: "redis shared prefix of the merged platform (MAIR-1240)"
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+            content: |
+              set -u
+              kubectl -n "$NAMESPACE" exec client-redis -- sh -c '
+                FAILED=0
+                as() { u=$1; p=$2; shift 2; redis-cli -h "$REDIS_HOST" --user "$u" --pass "$p" --no-auth-warning "$@" 2>&1; }
+                expect() { # <label> <expected substring> <actual output>
+                  case "$3" in
+                    *"$2"*) echo "ok    $1" ;;
+                    *) echo "FAIL  $1: expected \"$2\", got \"$3\""; FAILED=1 ;;
+                  esac
+                }
+                expect "auth-api opens a session under the shared prefix" OK "$(as auth-api "$AUTH_API_PASSWORD" set mairie360-api:session:e2e 1 EX 60)"
+                expect "mairie360-api reads it" 1 "$(as mairie360-api "$MAIRIE360_API_PASSWORD" get mairie360-api:session:e2e)"
+                expect "mairie360-api ends it" 1 "$(as mairie360-api "$MAIRIE360_API_PASSWORD" del mairie360-api:session:e2e)"
+                expect "auth-api writes the revocation list" OK "$(as auth-api "$AUTH_API_PASSWORD" set revoked:e2e-merged 1 EX 60)"
+                expect "an old API cannot read the shared prefix" NOPERM "$(as project-api "$PROJECT_API_PASSWORD" get mairie360-api:session:e2e)"
+                expect "auth-api cannot touch an old API prefix" NOPERM "$(as auth-api "$AUTH_API_PASSWORD" get core-api:e2e)"
+                expect "auth-api cannot publish the chat events" NOPERM "$(as auth-api "$AUTH_API_PASSWORD" publish mairie360-api:sse:chat-events x)"
+                # PUBLISH answers the number of subscribers (0 here), NOPERM if refused.
+                out="$(as mairie360-api "$MAIRIE360_API_PASSWORD" publish mairie360-api:sse:chat-events x)"
+                case "$out" in
+                  [0-9]*) echo "ok    mairie360-api publishes them" ;;
+                  *) echo "FAIL  mairie360-api publishes them: got \"$out\""; FAILED=1 ;;
+                esac
+                exit $FAILED
+              '
+            check:
+              ($error): ~
+
+    - name: postgres role
+      try:
+        - script:
+            env:
+              - name: NAMESPACE
+                value: ($namespace)
+            content: |
+              set -u
+              kubectl -n "$NAMESPACE" exec client-postgres -- sh -c '
+                FAILED=0
+                if psql -U core_api -tAc "select current_user" | grep -qx core_api; then
+                  echo "ok    core_api logs in with the password from the Secret"
+                else
+                  echo "FAIL  core_api cannot log in"; FAILED=1
+                fi
+                if PGPASSWORD=wrong psql -U core_api -c "select 1" >/dev/null 2>&1; then
+                  echo "FAIL  core_api logs in with a wrong password"; FAILED=1
+                else
+                  echo "ok    wrong password is refused"
+                fi
+                if psql -U core_api -tAc "select rolsuper from pg_roles where rolname = current_user" | grep -qx f; then
+                  echo "ok    core_api is not a superuser"
+                else
+                  echo "FAIL  core_api is a superuser"; FAILED=1
+                fi
+                # MAIR-1301: TLS with the server certificate verified, plaintext refused.
+                if psql -U core_api -tAc "select ssl from pg_stat_ssl where pid = pg_backend_pid()" | grep -qx t; then
+                  echo "ok    the session is encrypted (verify-full)"
+                else
+                  echo "FAIL  the session is not encrypted"; FAILED=1
+                fi
+                out="$(PGSSLMODE=disable psql -U core_api -c "select 1" 2>&1)"
+                case "$out" in
+                  *"no encryption"*) echo "ok    a plaintext connection is refused" ;;
+                  *) echo "FAIL  plaintext connection: $out"; FAILED=1 ;;
+                esac
+                # The pod address is not a name of the certificate.
+                ip="$(psql -U core_api -tAc "select host(inet_server_addr())")"
+                out="$(PGHOST="$ip" psql -U core_api -c "select 1" 2>&1)"
+                case "$out" in
+                  *"does not match host name"*) echo "ok    a name outside the certificate is not trusted" ;;
+                  *) echo "FAIL  connection by address $ip: $out"; FAILED=1 ;;
+                esac
+                exit $FAILED
+              '
+            check:
+              ($error): ~
