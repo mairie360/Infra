@@ -20,7 +20,10 @@ applies one environment without reading the others.
    (`domain not found` on 2026-12-22), or its records fail. If somebody applied them in the former
    root meanwhile, set `adopt_pending = true` in the three environments to import them instead.
 2. The *Terraform plan* comments of the pull request: `0 to destroy` for the four roots, `N to import`
-   for the environments, and nothing to add or change beyond point 1. Any `destroy` or `replace`: stop.
+   for the environments, and nothing to add or change beyond point 1, except what an import cannot read
+   back: `acl` / `force_destroy` on the buckets and `private@<project>` -> `private` on their ACL (the same
+   ACL is written again). Any `destroy` or `replace`: stop. Checked on Infra#62: 71 resources to add before the
+   split, 71 after it over the four roots.
 3. Nobody else applies: the state is locked during each step, not between them.
 4. Keep a copy of the state on the workstation (it holds no secret value):
    `scripts/tf.sh orgs/mairie360 state pull > ~/mairie360-before-split.tfstate`
