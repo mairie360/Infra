@@ -100,6 +100,14 @@ class CalledWorkflows(unittest.TestCase):
                     for scope, level in asked.items():
                         self.assertLessEqual(rank[level], rank[granted.get(scope, "none")], f"{path.name}:{name} -> {uses}: {scope}")
 
+    def test_the_documents_named_by_the_code_exist(self):
+        tracked = subprocess.run(["git", "-C", str(REPO), "ls-files", "-co", "--exclude-standard"], capture_output=True, text=True, check=True).stdout.split("\n")
+        for name in filter(None, tracked):
+            path = REPO / name
+            if path.suffix in (".md", ".yml", ".yaml", ".tf", ".j2", ".tfvars") and path.is_file():
+                for document in re.findall(r"(?<![\w/.])((?:deploiment|terraform|ansible)/docs/[\w/.-]+\.md)", path.read_text()):
+                    self.assertTrue((REPO / document).is_file(), f"{name} names {document}")
+
     def test_the_environment_secrets_of_a_called_workflow_are_named_by_its_caller(self):
         """They are EMPTY otherwise, without any error (seen on the first plan). Never `inherit` (MAIR-681)."""
         for path in sorted((REPO / ".github/workflows").glob("*.yml")):

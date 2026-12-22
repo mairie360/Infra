@@ -69,8 +69,19 @@ For `dev`, then `staging`, then `prod`:
 
 Undo: take it out of the list and run `phase2` again; the former repository is still there.
 
-After dev: in each service repository, set `versions_repository` in `cicd.yml` (the pull requests
-are ready). Before it, a dev release is not declared anywhere; without the App secrets, it fails.
+After dev: in each service repository, once `mairie360/CICD` has released the job (v6.9.0) and the versions
+app exists, bump its CICD pins and add to `cicd.yml`:
+
+```yaml
+    with:
+      versions_repository: mairie360/App_versions
+    secrets:
+      VERSIONS_APP_ID: ${{ secrets.VERSIONS_APP_ID }}
+      VERSIONS_APP_PK: ${{ secrets.VERSIONS_APP_PK }}
+```
+
+Not before: the input is unknown to the releases pinned today, and without the secrets the pipeline of `main`
+fails. Until a service has it, move its version with a pull request on `envs/dev/versions.yaml`.
 
 ## 6. Releases
 
@@ -86,6 +97,6 @@ are ready). Before it, a dev release is not declared anywhere; without the App s
    `deploiment_env_revisions`, the image updater (role `k8s_argocd`, `image-updater-app.yaml`), the
    former repository in `projects.yaml`, the `secrets.yaml` of `clusters/mairie360/instances/*`.
 3. `mairie360/CICD`: `promote-all.yml` opened pull requests on the former repository; releases replace it.
-4. Archive `ansible` and `Deploiment` with a last commit pointing here. Their unmerged branches are
-   listed in the pull request of the epic: decide for each before archiving.
+4. Archive `ansible` and `Deploiment` with a last commit pointing here. Look at their unmerged
+   branches first (`gh api repos/mairie360/Deploiment/branches`): nothing imported them.
 5. Remove the runner App from the two archived repositories and revoke `DEPLOIMENT_GIT_TOKEN`.
