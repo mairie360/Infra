@@ -87,6 +87,10 @@ jobs:
   terraform:
     needs: changes
     if: needs.changes.outputs.terraform == 'true'
+    # What the called workflow asks for: GitHub refuses to start the whole run otherwise.
+    permissions:
+      contents: read
+      packages: read
     uses: mairie360/CICD/.github/workflows/terraform_cicd.yml@dbc2b866df6c988ece260dd087fb4b08db76b299 # v6.9.0
     with:
       cicd_version: dbc2b866df6c988ece260dd087fb4b08db76b299 # v6.9.0

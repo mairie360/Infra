@@ -82,6 +82,27 @@ class Gate(unittest.TestCase):
             self.assertNotEqual(self.run_gate(**{name: "skipped"}), 0, name)
 
 
+class CalledWorkflows(unittest.TestCase):
+    """A called workflow asking for more than its caller job grants is a startup failure of the run."""
+
+    def test_callers_grant_what_the_local_workflows_ask_for(self):
+        rank = {"none": 0, "read": 1, "write": 2}
+        for path in sorted((REPO / ".github/workflows").glob("*.yml")):
+            caller = yaml.safe_load(path.read_text())
+            for name, job in caller["jobs"].items():
+                uses = str(job.get("uses", ""))
+                if not uses.startswith("./"):
+                    continue
+                granted = job.get("permissions", caller.get("permissions") or {})
+                called = yaml.safe_load((REPO / uses[2:]).read_text())
+                for asked in [called.get("permissions") or {}] + [j.get("permissions") or {} for j in called["jobs"].values()]:
+                    for scope, level in asked.items():
+                        self.assertLessEqual(rank[level], rank[granted.get(scope, "none")], f"{path.name}:{name} -> {uses}: {scope}")
+
+    def test_the_terraform_pipeline_gets_its_two_reads(self):
+        self.assertEqual(CI["jobs"]["terraform"]["permissions"], {"contents": "read", "packages": "read"})
+
+
 class Layout(unittest.TestCase):
     def test_the_real_inventory_and_local_secrets_stay_ignored(self):
         for path in ("ansible/inventory/hosts.yml", "ansible/secrets.yml", "deploiment/.env", "terraform/iam/terraform.tfstate",
