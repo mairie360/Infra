@@ -165,8 +165,8 @@ class MaskAddresses(unittest.TestCase):
 
     def test_every_plan_and_apply_goes_through_it(self):
         for name in ("terraform-plan.yml", "terraform-apply.yml"):
-            text = (REPO.parent / ".github/workflows" / name).read_text()
-            shown = re.findall(r"scripts/tf\.sh \"\$ROOT\" (?:plan|apply)[^\n]*(?:\\\n[^\n]*)?", text)
+            text = (REPO.parent / ".github/workflows" / name).read_text().replace("\\\n", " ")
+            shown = re.findall(r'scripts/tf\.sh "\$ROOT" (?:plan|apply).*', text)
             self.assertTrue(shown)
             for command in shown:
                 self.assertIn("mask-addresses.sh", command)

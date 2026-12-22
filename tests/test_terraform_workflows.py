@@ -102,7 +102,7 @@ class Workflows(unittest.TestCase):
     def test_plan_errors_reach_the_comment_and_the_summary(self):
         # Infra#4: a plan that failed before terraform ran (no key) posted an empty comment.
         for name, job in (("terraform-plan.yml", "plan"), ("terraform-apply.yml", "plan")):
-            self.assertRegex(steps_text(load(name)["jobs"][job]), r"2>&1 \| tee plan\.txt", name)
+            self.assertRegex(steps_text(load(name)["jobs"][job]), r"2>&1 \| scripts/mask-addresses\.sh \| tee plan\.txt", name)
 
     def test_checkouts_do_not_keep_the_token(self):
         for path in WORKFLOWS.glob("*.yml"):
