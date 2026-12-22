@@ -135,7 +135,7 @@ Takes { root, config }.
 {{- $names := list -}}
 {{- range (.root.Values.commonEnv | default list) }}{{ $names = append $names .name }}{{ end -}}
 {{- range (.config.env | default list) }}{{ $names = append $names .name }}{{ end -}}
-{{- $version := ((.config.image | default dict).tag | default "") | toString -}}
+{{- $version := include "mairie360.imageTag" (dict "context" .root "image" .config.image "key" "image") -}}
 {{- if and $version (not (has "APP_VERSION" $names)) }}
 - name: APP_VERSION
   value: {{ $version | quote }}

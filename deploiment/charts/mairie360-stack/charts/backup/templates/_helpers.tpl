@@ -192,7 +192,7 @@ admits nothing else (no Service, no port exposed).
 
 {{- define "backup.inventoryInit" -}}
 - name: inventory
-  image: "{{ .Values.sealing.inventoryImage.repository }}:{{ required "backup.sealing.inventoryImage.tag is required when backup.sealing.enabled=true (the liquibase.image.tag of the instance)" .Values.sealing.inventoryImage.tag }}"
+  image: "{{ include "mairie360.image" (dict "context" $ "image" .Values.sealing.inventoryImage "key" "backup.sealing.inventoryImage") }}"
   imagePullPolicy: IfNotPresent
   command: ["cp", "/gdpr/inventory.yaml", "/inventory/inventory.yaml"]
   securityContext:
@@ -202,7 +202,7 @@ admits nothing else (no Service, no port exposed).
 {{- end -}}
 
 {{- define "backup.complianceImage" -}}
-"{{ .Values.sealing.image.repository }}:{{ required "backup.sealing.image.tag is required when backup.sealing.enabled=true" .Values.sealing.image.tag }}"
+"{{ include "mairie360.image" (dict "context" $ "image" .Values.sealing.image "key" "backup.sealing.image") }}"
 {{- end -}}
 
 {{/* MAIR-240: the restore needs an exact snapshot id. `latest` (or none) is

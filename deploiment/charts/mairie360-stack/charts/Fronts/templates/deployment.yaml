@@ -40,7 +40,7 @@ spec:
       {{- end }}
       containers:
         - name: {{ $name }}
-          image: "{{ $frontConfig.image.repository }}:{{ required (printf "Fronts.instances.%s.image.tag est obligatoire (pas de :latest)" $frontName) $frontConfig.image.tag }}"
+          image: "{{ include "mairie360.image" (dict "context" $ "image" $frontConfig.image "key" (printf "Fronts.instances.%s.image" $frontName)) }}"
           imagePullPolicy: {{ $frontConfig.image.pullPolicy | default "IfNotPresent" }}
           securityContext:
             {{- toYaml $.Values.containerSecurityContext | nindent 12 }}

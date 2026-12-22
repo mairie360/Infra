@@ -83,7 +83,7 @@ spec:
       {{- end }}
       containers:
         - name: {{ $apiName }}
-          image: "{{ $apiConfig.image.repository }}:{{ required (printf "APIs.instances.%s.image.tag est obligatoire (pas de :latest)" $apiName) $apiConfig.image.tag }}"
+          image: "{{ include "mairie360.image" (dict "context" $ "image" $apiConfig.image "key" (printf "APIs.instances.%s.image" $apiName)) }}"
           imagePullPolicy: {{ $apiConfig.image.pullPolicy | default "IfNotPresent" }}
           securityContext:
             {{- toYaml $.Values.containerSecurityContext | nindent 12 }}

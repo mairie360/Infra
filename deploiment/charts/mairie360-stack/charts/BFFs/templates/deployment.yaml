@@ -42,7 +42,7 @@ spec:
       {{- end }}
       containers:
         - name: {{ $bffName }}
-          image: "{{ $bffConfig.image.repository }}:{{ required (printf "BFFs.instances.%s.image.tag est obligatoire (pas de :latest)" $bffName) $bffConfig.image.tag }}"
+          image: "{{ include "mairie360.image" (dict "context" $ "image" $bffConfig.image "key" (printf "BFFs.instances.%s.image" $bffName)) }}"
           imagePullPolicy: {{ $bffConfig.image.pullPolicy | default "IfNotPresent" }}
           securityContext:
             {{- toYaml $.Values.containerSecurityContext | nindent 12 }}

@@ -58,7 +58,7 @@ spec:
       {{- end }}
       containers:
         - name: database
-          image: "{{ .Values.image.repository }}:{{ required "database.image.tag est obligatoire (pas de :latest)" .Values.image.tag }}"
+          image: "{{ include "mairie360.image" (dict "context" $ "image" .Values.image "key" "database.image") }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
             - "-c"
@@ -144,7 +144,7 @@ spec:
         # it when cert-manager renews the Secret (the kubelet updates the
         # files in place), or the old one is served until it expires.
         - name: tls-reload
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: "{{ include "mairie360.image" (dict "context" $ "image" .Values.image "key" "database.image") }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           command: ["sh", "-c"]
           args:

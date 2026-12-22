@@ -87,7 +87,7 @@ tests:
     templates: [charts/backup/templates/cronjob.yaml]
     asserts:
       - failedTemplate:
-          errorPattern: "backup.sealing.image.tag is required"
+          errorPattern: "backup.sealing.image.tag est obligatoire"
 
   - it: compliance-api destroys the user's key at erasure when the Key Manager is configured
     set:

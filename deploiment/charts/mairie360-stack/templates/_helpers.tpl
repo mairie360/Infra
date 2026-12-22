@@ -308,3 +308,22 @@ checked once by templates/feature-flags.yaml. Takes the root context of any char
 - name: FEATURE_FLAGS
   value: {{ include "mairie360.featureFlags" . | quote }}
 {{- end -}}
+
+{{/*
+[NOUVEAU] MAIR-1473: image of a mairie360 service, `repository:tag`.
+The tag comes from `global.versions`, the `services` map of envs/<env>/versions.yaml of
+mairie360/App_versions (image name -> tag, passed by the instances ApplicationSet of
+ansible/roles/k8s_argocd), else from the `tag` of the values. Never a `latest` default.
+Usage: include "mairie360.image" (dict "context" $ "image" .Values.image "key" "database.image")
+*/}}
+{{- define "mairie360.imageTag" -}}
+{{- $versions := (.context.Values.global | default dict).versions | default dict -}}
+{{- $image := .image | default dict -}}
+{{- $name := base ($image.repository | default "") -}}
+{{- $tag := (index $versions $name) | default $image.tag | default "" | toString -}}
+{{- required (printf "%s.tag est obligatoire (pas de :latest)" .key) $tag -}}
+{{- end -}}
+
+{{- define "mairie360.image" -}}
+{{ .image.repository }}:{{ include "mairie360.imageTag" . }}
+{{- end -}}

@@ -14,6 +14,11 @@ global:
   # Domaine public. Les fronts sont exposés sur https://<front>.<domain>
   domain: "mairie360-eip.fr"
 
+  # [NOUVEAU] MAIR-1473: tag of each mairie360 image (image name -> tag), passed by the instances
+  # ApplicationSet from envs/<env>/versions.yaml of mairie360/App_versions. An image listed here
+  # wins over the `image.tag` of the values; one that is not keeps it. Never set it by hand.
+  versions: {}
+
   # Time zone of the town hall, as an IANA name (MAIR-1507): INSTANCE_TIMEZONE of
   # every front, which shows dates and times in it. An overseas instance sets its
   # own ("Indian/Reunion", "America/Martinique", ...). The fronts silently fall
