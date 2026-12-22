@@ -46,9 +46,14 @@ instance_secret_env:
   templates_access_key: TEMPLATES_S3_ACCESS_KEY
   templates_secret_key: TEMPLATES_S3_SECRET_KEY
 
-# Where the generated secrets.yaml is copied back: the Deploiment checkout
-# next to this repo (Devops/ansible + Devops/Deploiment).
-deploiment_local_path: "{{ playbook_dir }}/../../Deploiment"
+# Where the generated secrets.yaml is copied back (MAIR-1371): envs/<env>/ of the App_versions
+# checkout next to this repository, or, for an environment not cut over yet
+# (app_versions_envs), the instance folder of the former Deploiment checkout next to it.
+app_versions_local_path: "{{ playbook_dir }}/../../../App_versions"
+deploiment_local_path: "{{ playbook_dir }}/../../../Deploiment"
+sealed_secrets_dest: >-
+  {{ app_versions_local_path ~ '/envs/' ~ env_name if env_name in app_versions_envs
+     else deploiment_local_path ~ '/clusters/' ~ org_id ~ '/instances/' ~ env_name }}/secrets.yaml
 
 # --- Vault: Scaleway Secret Manager (MAIR-617) --------------------------------
 # What exists nowhere but on the instance is kept in Secret Manager, never on

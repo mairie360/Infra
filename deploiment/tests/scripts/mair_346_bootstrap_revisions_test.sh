@@ -22,7 +22,7 @@ mutate() {
   local dir="$TMP/$1"
   cp -r "$ROOT/bootstrap" "$dir"
   python3 - "$dir/$2" "$3" <<'PY'
-import sys
+import re, sys
 p, expr = sys.argv[1], sys.argv[2]
 s = open(p).read()
 new = eval(expr)
@@ -35,19 +35,22 @@ PY
 expect pass "the repository's bootstrap/" "$ROOT/bootstrap"
 
 expect fail "traefik read from its Helm repository again" "$(mutate chart appsets/traefik-appset.yaml \
-  "s.replace('repoURL: https://github.com/mairie360/Deploiment.git', 'repoURL: https://traefik.github.io/charts\n        chart: traefik').replace(\"targetRevision: '{{ .values.revision }}'\", 'targetRevision: 41.6.0')")"
+  "re.sub(r'targetRevision: .*', 'targetRevision: 41.6.0', s.replace('repoURL: https://github.com/mairie360/Infra.git', 'repoURL: https://traefik.github.io/charts\n        chart: traefik'))")"
 
 expect fail "cert-manager pinned to main" "$(mutate main appsets/cert-manager-appset.yaml \
-  "s.replace(\"targetRevision: '{{ .values.revision }}'\", 'targetRevision: main')")"
+  "re.sub(r'targetRevision: .*', 'targetRevision: main', s)")"
 
-expect fail "sealed-secrets revision not read from the cluster annotation" "$(mutate annotation appsets/sealed-secrets-appset.yaml \
-  "s.replace('index .metadata.annotations \"mairie360.fr/revision\"', 'index .metadata.labels \"mairie360.fr/env\"')")"
+expect fail "sealed-secrets no longer paired with its environment's versions.yaml" "$(mutate versions appsets/sealed-secrets-appset.yaml \
+  "s.replace('envs/{{ index .metadata.labels \"mairie360.fr/env\" }}/versions.yaml', 'envs/*/versions.yaml')")"
+
+expect fail "sealed-secrets versions read from a branch" "$(mutate branch appsets/sealed-secrets-appset.yaml \
+  "s.replace('revision: main', 'revision: staging')")"
 
 expect fail "cluster-issuers without goTemplate" "$(mutate gotemplate appsets/cluster-issuer-appset.yaml \
   "s.replace('  goTemplate: true\n', '')")"
 
 expect fail "traefik read outside bootstrap/" "$(mutate path appsets/traefik-appset.yaml \
-  "s.replace('path: bootstrap/addons/traefik', 'path: charts/traefik')")"
+  "s.replace('path: deploiment/bootstrap/addons/traefik', 'path: charts/traefik')")"
 
 expect fail "an IP in cert-manager's values (MAIR-157)" "$(mutate ip addons/cert-manager/values.yaml \
   "s + '\n# dns01 resolver 51.15.0.1\n'")"
@@ -59,42 +62,30 @@ expect fail "an IPv6 address in cert-manager's AppSet (MAIR-157)" "$(mutate ipv6
   "s + '\n# resolver 2001:db8::53\n'")"
 
 expect fail "an instance selector written with matchExpressions, pinned to main" "$(mutate expr appsets/cert-manager-appset.yaml \
-  "s.replace('          matchLabels:\n            mairie360.fr/role: instance\n', '          matchExpressions:\n            - key: mairie360.fr/role\n              operator: In\n              values: [instance]\n').replace(\"targetRevision: '{{ .values.revision }}'\", 'targetRevision: main')")"
+  "re.sub(r'targetRevision: .*', 'targetRevision: main', re.sub(r'matchLabels:\n( +)mairie360.fr/role: instance', r'matchExpressions: [{key: mairie360.fr/role, operator: In, values: [instance]}]', s))")"
 
 # An instance AppSet named *.yml is checked too.
 dir="$TMP/yml"; cp -r "$ROOT/bootstrap" "$dir"
-sed "s/targetRevision: '{{ .values.revision }}'/targetRevision: main/" \
+sed "s/targetRevision: .*/targetRevision: main/" \
   "$dir/appsets/sealed-secrets-appset.yaml" > "$dir/appsets/sealed-secrets-appset.yml"
 rm "$dir/appsets/sealed-secrets-appset.yaml"
 expect fail "an instance AppSet named *.yml, pinned to main" "$dir"
 
-# The revision expression itself, evaluated with Helm's Go template + sprig
-# engine (Argo CD's goTemplate has the same `default`, `index`): the
-# annotation when present, `main` when the cluster has no annotation at all or
-# not this one.
-EXPRS=$(python3 - "$ROOT/bootstrap/appsets" <<'PY'
-import glob, sys, yaml
-for p in sorted(glob.glob(sys.argv[1] + "/*.yaml")):
-    for d in yaml.safe_load_all(open(p)):
-        for g in ((d or {}).get("spec") or {}).get("generators") or []:
-            r = ((g.get("clusters") or {}).get("values") or {}).get("revision")
-            if r:
-                print(r)
-PY
-)
+# The revision expression itself, evaluated with Helm's Go template engine (Argo CD's goTemplate
+# has the same functions): main for dev, the `infra:` tag elsewhere.
 mkdir -p "$TMP/expr/templates"
 printf 'apiVersion: v2\nname: expr\nversion: 0.1.0\n' > "$TMP/expr/Chart.yaml"
-while IFS= read -r e; do
-  printf 'kind: ConfigMap\nrev: "{{ with .Values.cluster }}%s{{ end }}"\n' "$e" > "$TMP/expr/templates/r.yaml"
-  for c in "staging|--set-string cluster.metadata.annotations.mairie360\\.fr/revision=staging" \
-           "main|--set-string cluster.metadata.annotations.other=x" \
-           "main|--set-string cluster.metadata.name=x"; do
-    want=${c%%|*}
-    # shellcheck disable=SC2086 # the --set-string flag is split on purpose
-    got=$(helm template e "$TMP/expr" ${c#*|} 2>&1 | sed -n 's/^rev: "\{0,1\}\([^"]*\)"\{0,1\}$/\1/p')
-    if [ "$got" = "$want" ]; then echo "  OK    revision expression (${c#*cluster.}): $got"
-    else echo "  FAIL  revision expression (${c#*cluster.}): expected $want, got $got"; FAILED=1; fi
-  done
-done <<<"$(echo "$EXPRS" | sort -u)"
+E=$(python3 - "$ROOT/bootstrap/appsets/traefik-appset.yaml" <<'PY'
+import sys, yaml
+print(yaml.safe_load(open(sys.argv[1]))["spec"]["template"]["spec"]["source"]["targetRevision"])
+PY
+)
+printf 'kind: ConfigMap\nrev: "{{ with .Values.cluster }}%s{{ end }}"\n' "$E" > "$TMP/expr/templates/r.yaml"
+for c in "dev|main" "staging|infra-v2.3.0" "prod|infra-v2.3.0"; do
+  got=$(helm template e "$TMP/expr" --set-string "cluster.metadata.labels.mairie360\.fr/env=${c%%|*}" \
+    --set-string cluster.infra=infra-v2.3.0 2>&1 | sed -n 's/^rev: "\{0,1\}\([^"]*\)"\{0,1\}$/\1/p')
+  if [ "$got" = "${c#*|}" ]; then echo "  OK    ${c%%|*} reads bootstrap/ at $got"
+  else echo "  FAIL  ${c%%|*}: expected ${c#*|}, got $got"; FAILED=1; fi
+done
 
 exit "$FAILED"

@@ -1,11 +1,31 @@
 # Variables communes à toutes les machines, tous groupes confondus.
 
-deploiment_repo_url: "https://github.com/mairie360/Deploiment.git"
+# [CHANGEMENT] MAIR-1372: the manifests live in the deploiment/ folder of this repository. The
+# variables keep their former name. Clones on the Argo CD machine go to infra_checkout_dir, at
+# infra_checkout_version (the operations wrapper passes the promoted infra-v* tag there; nothing
+# Argo CD follows depends on it).
+deploiment_repo_url: "https://github.com/mairie360/Infra.git"
+infra_checkout_dir: /opt/Infra
+infra_checkout_version: "{{ deploiment_repo_branch }}"
+deploiment_dir: "{{ infra_checkout_dir }}/deploiment"
+
+# Versions of the services and sealed secrets of every environment (MAIR-1473):
+# envs/<env>/versions.yaml and envs/<env>/secrets.yaml.
+app_versions_repo_url: "https://github.com/mairie360/App_versions.git"
+app_versions_repo_branch: main
+# Environments cut over to Infra + App_versions. The others keep following the former Deploiment
+# repository. Add one at a time (dev, staging, prod), then re-run role k8s_argocd:
+# deploiment/docs/en/infra-cutover.md. Global to every group, like deploiment_env_revisions.
+app_versions_envs: []
+# The former repository, read until the last environment is cut over, then archived (MAIR-1373).
+legacy_deploiment_repo_url: "https://github.com/mairie360/Deploiment.git"
+
 # Branche suivie. Reprise à la fois par platform-app.yaml et par
 # l'ApplicationSet des instances : les deux ne peuvent pas diverger, ce qui
 # évite le « je pousse mais rien ne change ».
 deploiment_repo_branch: "main"
 
+# Legacy, for the environments not in app_versions_envs (to remove with them, MAIR-1373).
 # Git revision of Deploiment that each environment's Application follows
 # (chart + values.yaml + secrets.yaml, one single source). `dev` follows
 # deploiment_repo_branch, so pointing it at a feature branch still tests a

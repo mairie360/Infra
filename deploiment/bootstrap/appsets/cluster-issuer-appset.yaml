@@ -7,6 +7,7 @@ metadata:
   namespace: argocd
 spec:
   goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
   # MAIR-710: deleting this ApplicationSet, or a cluster leaving its
   # generator, removes the Application only, never the add-on on the instance
   # (CRDs included: deleting the SealedSecret CRD would delete every Secret).
@@ -16,23 +17,29 @@ spec:
   # cert-manager (ClusterIssuer CRD): the retry policy absorbs the initial
   # "CRD not found".
   generators:
-    - clusters:
-        selector:
-          matchLabels:
-            mairie360.fr/role: instance
-        values:
-          # See cert-manager-appset.yaml: the machine's revision, `main` when
-          # the mairie360.fr/revision annotation is absent.
-          revision: '{{ if .metadata.annotations }}{{ index .metadata.annotations "mairie360.fr/revision" | default "main" }}{{ else }}main{{ end }}'
+    # See cert-manager-appset.yaml: the machine's revision is the `infra:` tag of its
+    # environment in App_versions, main for dev.
+    - matrix:
+        generators:
+          - clusters:
+              selector:
+                matchLabels:
+                  mairie360.fr/role: instance
+          - git:
+              repoURL: https://github.com/mairie360/App_versions.git
+              revision: main
+              requeueAfterSeconds: 60
+              files:
+                - path: 'envs/{{ index .metadata.labels "mairie360.fr/env" }}/versions.yaml'
   template:
     metadata:
       name: 'cluster-issuers-{{ .name }}'
     spec:
       project: mairie360-platform
       source:
-        repoURL: https://github.com/mairie360/Deploiment.git
-        targetRevision: '{{ .values.revision }}'
-        path: bootstrap/cluster-addons
+        repoURL: https://github.com/mairie360/Infra.git
+        targetRevision: '{{ if eq (index .metadata.labels "mairie360.fr/env") "dev" }}main{{ else }}{{ .infra }}{{ end }}'
+        path: deploiment/bootstrap/cluster-addons
         directory:
           recurse: false
       destination:

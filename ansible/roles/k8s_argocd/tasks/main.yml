@@ -77,26 +77,27 @@
 
 # --- Amorçage GitOps ----------------------------------------------------------
 
-- name: Récupérer le dépôt Deploiment (pour platform-app.yaml)
+- name: Check out mairie360/Infra (deploiment/bootstrap/platform-app.yaml)
   ansible.builtin.git:
     repo: "{{ deploiment_repo_url }}"
-    dest: /opt/Deploiment
-    version: "{{ deploiment_repo_branch }}"
+    dest: "{{ infra_checkout_dir }}"
+    version: "{{ infra_checkout_version }}"
     force: true
+    umask: "0022"
 
 - name: Adapter platform-app.yaml au dépôt et à la branche déployés
   ansible.builtin.replace:
-    path: /opt/Deploiment/bootstrap/platform-app.yaml
+    path: "{{ deploiment_dir }}/bootstrap/platform-app.yaml"
     regexp: "{{ item.re }}"
     replace: "{{ item.rep }}"
   loop:
-    - { re: "repoURL: https://github.com/mairie360/Deploiment.git", rep: "repoURL: {{ deploiment_repo_url }}" }
+    - { re: "repoURL: https://github.com/mairie360/Infra.git", rep: "repoURL: {{ deploiment_repo_url }}" }
     - { re: "targetRevision: main", rep: "targetRevision: {{ deploiment_repo_branch }}" }
   loop_control:
     label: "{{ item.re }}"
 
 - name: Appliquer l'Application racine (socle du groupe)
-  ansible.builtin.command: kubectl apply -n argocd -f /opt/Deploiment/bootstrap/platform-app.yaml
+  ansible.builtin.command: kubectl apply -n argocd -f {{ deploiment_dir }}/bootstrap/platform-app.yaml
   environment:
     KUBECONFIG: /etc/rancher/k3s/k3s.yaml
   register: platform_apply
@@ -105,7 +106,7 @@
 - name: Rendre l'ApplicationSet des instances du groupe
   ansible.builtin.template:
     src: instances-appset.yaml.j2
-    dest: /opt/Deploiment/instances-appset.yaml
+    dest: "{{ deploiment_dir }}/instances-appset.yaml"
     mode: "0644"
 
 # --- Image tags outside git (MAIR-186, MAIR-444) -----------------------------
@@ -204,7 +205,7 @@
 # not versioned in Deploiment because it depends on org_id: each group has its
 # own, and no Argo CD sees another group's instances.
 - name: Appliquer l'ApplicationSet des instances
-  ansible.builtin.command: kubectl apply -n argocd -f /opt/Deploiment/instances-appset.yaml
+  ansible.builtin.command: kubectl apply -n argocd -f {{ deploiment_dir }}/instances-appset.yaml
   environment:
     KUBECONFIG: /etc/rancher/k3s/k3s.yaml
   register: appset_apply
@@ -399,12 +400,12 @@
 - name: Render the ImageUpdaters of the group
   ansible.builtin.template:
     src: image-updaters.yaml.j2
-    dest: /opt/Deploiment/image-updaters.yaml
+    dest: "{{ deploiment_dir }}/image-updaters.yaml"
     mode: "0644"
   when: groups[org_group ~ '_instances'] | default([]) | length > 0
 
 - name: Apply the ImageUpdaters of the group
-  ansible.builtin.command: kubectl apply -f /opt/Deploiment/image-updaters.yaml
+  ansible.builtin.command: kubectl apply -f {{ deploiment_dir }}/image-updaters.yaml
   environment:
     KUBECONFIG: /etc/rancher/k3s/k3s.yaml
   register: imageupdaters_apply

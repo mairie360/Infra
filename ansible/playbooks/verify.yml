@@ -166,10 +166,20 @@
     # the runner user with the runner's least-privilege kubeconfig, exactly
     # like the Promote workflow does: a missing permission shows up here
     # rather than as a blocked promotion.
-    - name: Full acceptance test of the instance (Deploiment/scripts/verify.sh)
+    - name: Check out mairie360/Infra on the Argo CD machine
+      ansible.builtin.git:
+        repo: "{{ deploiment_repo_url }}"
+        dest: "{{ infra_checkout_dir }}"
+        version: "{{ infra_checkout_version }}"
+        force: true
+        umask: "0022"
+      delegate_to: "{{ groups[org_group ~ '_argocd'][0] }}"
+      throttle: 1
+
+    - name: Full acceptance test of the instance (deploiment/scripts/verify.sh)
       ansible.builtin.command:
         cmd: "./scripts/verify.sh {{ env_name }} {{ env_name }} {{ instance_domain }}"
-        chdir: /opt/Deploiment
+        chdir: "{{ deploiment_dir }}"
       environment:
         KUBECONFIG: >-
           {{ ('/home/gh-runner/.kube/instance-' if as_runner | bool else '/root/.kube/instance-') ~ env_name ~ '.yaml' }}
@@ -325,7 +335,7 @@
 # Every check below that fails is a gap. The play fails on any gap that is not
 # listed in `gdpr_allowed_gaps` (group_vars) with its reason: a known gap is
 # tracked there, never silently ignored. The decisions come from the Deploiment
-# checkout of the group's Argo CD machine (/opt/Deploiment/compliance/<org_id>/,
+# checkout of the group's Argo CD machine (deploiment/compliance/<org_id>/,
 # MAIR-294).
 # =============================================================================
 
@@ -334,7 +344,7 @@
   become: true
   gather_facts: false
   vars:
-    compliance_dir: "/opt/Deploiment/compliance/{{ org_id }}"
+    compliance_dir: "{{ deploiment_dir }}/compliance/{{ org_id }}"
     argocd_host: "{{ groups[org_group ~ '_argocd'][0] }}"
   tasks:
     - name: Read the access decisions of the mairie (Deploiment compliance/)

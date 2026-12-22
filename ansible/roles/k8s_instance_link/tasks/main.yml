@@ -54,9 +54,19 @@
 # The instances ApplicationSet only creates an Application for folders that
 # exist on the tracked branch: without one, the instance is registered but
 # nothing is ever deployed on it, with no error anywhere.
-- name: Check that the instance values exist on the tracked Deploiment branch
+- name: Check out mairie360/Infra on the Argo CD machine
+  ansible.builtin.git:
+    repo: "{{ deploiment_repo_url }}"
+    dest: "{{ infra_checkout_dir }}"
+    version: "{{ infra_checkout_version }}"
+    force: true
+    umask: "0022"
+  delegate_to: "{{ argocd_host }}"
+  throttle: 1
+
+- name: Check that the instance values exist in the manifests
   ansible.builtin.stat:
-    path: "/opt/Deploiment/clusters/{{ org_id }}/instances/{{ env_name }}/values.yaml"
+    path: "{{ deploiment_dir }}/clusters/{{ org_id }}/instances/{{ env_name }}/values.yaml"
   delegate_to: "{{ argocd_host }}"
   register: instance_values
 
@@ -64,8 +74,8 @@
   ansible.builtin.assert:
     that: instance_values.stat.exists
     fail_msg: >-
-      clusters/{{ org_id }}/instances/{{ env_name }}/values.yaml is missing on
-      branch {{ deploiment_repo_branch }} of {{ deploiment_repo_url }}. Create
+      deploiment/clusters/{{ org_id }}/instances/{{ env_name }}/values.yaml is missing on
+      {{ infra_checkout_version }} of {{ deploiment_repo_url }}. Create
       and push it, then re-run site.yml (phase 2 refreshes the checkout).
 
 # --- Récupération du kubeconfig de l'instance ---------------------------------

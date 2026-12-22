@@ -52,7 +52,7 @@
       ansible.builtin.assert:
         that:
           - item.spec.writeBackConfig.method == 'git:secret:argocd/deploiment-git-creds'
-          - item.spec.writeBackConfig.gitConfig.repository == deploiment_repo_url
+          - item.spec.writeBackConfig.gitConfig.repository == legacy_deploiment_repo_url
         fail_msg: "{{ item.metadata.name }}: {{ item.spec.writeBackConfig | to_json }}"
       loop: "{{ updaters }}"
       loop_control:
@@ -150,6 +150,19 @@
         fail_msg: "{{ appset.spec.template.spec.source.helm.valueFiles | join(', ') }}"
       vars:
         files: "{{ appset.spec.template.spec.source.helm.valueFiles | map('basename') | list }}"
+
+    # MAIR-1473: an environment cut over to App_versions leaves argocd-image-updater, whose tags
+    # would go to a repository nothing reads any more.
+    - name: "MAIR-1473: no environment is cut over by default"
+      ansible.builtin.assert:
+        that: app_versions_envs == []
+
+    - name: "MAIR-1473: a cut-over dev has no ImageUpdater, staging keeps its own"
+      ansible.builtin.assert:
+        that: cut | map(attribute='metadata.name') | list == ['staging']
+        fail_msg: "{{ cut | map(attribute='metadata.name') | list }}"
+      vars:
+        cut: "{{ lookup('ansible.builtin.template', '../roles/k8s_argocd/templates/image-updaters.yaml.j2', template_vars=group_vars | combine({'app_versions_envs': ['dev']})) | ansible.builtin.from_yaml_all | select | list }}"
 
     - name: The ApplicationSet no longer preserves Helm parameters set outside git
       ansible.builtin.assert:

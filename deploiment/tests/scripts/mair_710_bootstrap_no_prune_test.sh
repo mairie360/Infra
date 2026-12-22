@@ -5,9 +5,9 @@
 #   - `platform` does not prune;
 #   - every ApplicationSet of bootstrap/appsets/ keeps the add-on's resources
 #     when its Application is deleted (preserveResourcesOnDeletion, and no
-#     explicit resources finalizer, which would override it)...
-#   - ...except the ingress controllers, whose finalizer frees ports 80/443
-#     when a machine switches controller (ADR 0001).
+#     explicit resources finalizer, which would override it);
+#   - Traefik included since MAIR-1372: ingress-nginx is gone, no machine
+#     switches controller any more.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
@@ -15,8 +15,8 @@ python3 - "$ROOT" <<'PY'
 import glob, os, sys, yaml
 
 root = sys.argv[1]
-# ApplicationSets whose Applications must delete the add-on with them.
-CASCADE = {"ingress-nginx", "traefik"}
+# ApplicationSets whose Applications must delete the add-on with them: none.
+CASCADE = set()
 failed = False
 
 def check(ok, label):
@@ -43,7 +43,7 @@ for path in sorted(glob.glob(os.path.join(root, "bootstrap/appsets/*.yaml"))):
         check(preserve is True and not finalizers,
               f"{name}: preserveResourcesOnDeletion and no explicit finalizer")
 
-check({"cert-manager", "cluster-issuers", "sealed-secrets"} <= seen,
+check({"cert-manager", "cluster-issuers", "sealed-secrets", "traefik"} <= seen,
       "the add-on ApplicationSets were all found")
 sys.exit(1 if failed else 0)
 PY

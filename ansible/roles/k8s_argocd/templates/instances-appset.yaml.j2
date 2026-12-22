@@ -3,6 +3,16 @@
 #
 # ApplicationSet SCOPED TO GROUP "{{ org_id }}".
 #
+# [CHANGEMENT] MAIR-1372, MAIR-1473: two kinds of environments while the platform moves to
+# mairie360/Infra + mairie360/App_versions (deploiment/docs/en/infra-cutover.md):
+#   - those of app_versions_envs ({{ app_versions_envs | join(', ') or 'none yet' }}): two sources, the chart and values of
+#     mairie360/Infra (main for dev, the `infra:` tag of versions.yaml elsewhere) and the image
+#     tags and sealed secrets of App_versions envs/<env>/. No environment branch, no
+#     argocd-image-updater;
+#   - the others: one source, the archived Deploiment repository, exactly as before.
+# Moving an environment from one list to the other keeps its Application (same name): nothing
+# is deleted, its source changes.
+#
 # It only scans clusters/{{ org_id }}/instances/*: this Argo CD never sees
 # another client's instances. That is why environment names need no prefix —
 # a client "prod" does not collide with the mairie360 "prod", since both live
@@ -22,24 +32,42 @@ spec:
   # reverts and Argo CD reports.
 
   generators:
+{% if app_versions_envs | length > 0 %}
+    # One element per envs/<env>/versions.yaml: `.path.basename` is the environment, `.infra`
+    # and `.services` the content of the file.
     - git:
-        repoURL: {{ deploiment_repo_url }}
-        revision: {{ deploiment_repo_branch }}
+        repoURL: {{ app_versions_repo_url }}
+        revision: {{ app_versions_repo_branch }}
+        requeueAfterSeconds: 60
+        files:
+{% for env in app_versions_envs %}
+          - path: "envs/{{ env }}/versions.yaml"
+{% endfor %}
+{% endif %}
+    - git:
+        repoURL: {{ legacy_deploiment_repo_url }}
+        revision: main
         directories:
           - path: "clusters/{{ org_id }}/instances/*"
+{% for env in app_versions_envs %}
+          - path: "clusters/{{ org_id }}/instances/{{ env }}"
+            exclude: true
+{% endfor %}
 
   template:
     metadata:
       name: '{% raw %}{{ .path.basename }}{% endraw %}'
     spec:
       # MAIR-414: Deploiment's bootstrap/appsets/projects.yaml (this repo
-      # only, mairie360-* namespaces, no cluster-scoped kind but Namespace
+      # and App_versions only, mairie360-* namespaces, no cluster-scoped kind but Namespace
       # and the collector's ClusterRole/Binding). It must exist before this
       # AppSet is applied: Deploiment main first, then this role.
       project: mairie360-instances
+      # This source is the one of the environments not cut over yet; templatePatch replaces it
+      # for the others.
       # SINGLE source on purpose: chart and values come from the same repo at
       # the same revision. The previous multi-source layout (chart + a `ref:`
-      # source feeding $values, both on {{ deploiment_repo_branch }}) resolved
+      # source feeding $values, both on main) resolved
       # the branch twice; a push landing in between made the repo-server
       # reject the generation ("cannot reference a different revision of the
       # same repository") and the sync operation stayed pinned on the old SHA
@@ -53,17 +81,17 @@ spec:
       # inside the repository root.
       #
       # The revision depends on the environment (deploiment_env_revisions):
-      # dev follows {{ deploiment_repo_branch }}, staging and prod follow the
+      # dev follows main, staging and prod follow the
       # branches the "Promote" workflow of Deploiment advances. The git
-      # generator above still lists directories on {{ deploiment_repo_branch }}
+      # generator above still lists directories on main
       # only, so a new environment directory must be promoted before its
       # Application can render. The same map is written on each instance's
       # cluster Secret as the annotation mairie360.fr/revision (role
       # k8s_instance_link, MAIR-346), which Deploiment's bootstrap AppSets
       # follow: keep both on deploiment_env_revisions.
       source:
-        repoURL: {{ deploiment_repo_url }}
-        targetRevision: '{% raw %}{{ index (dict{% endraw %}{% for env, rev in deploiment_env_revisions.items() %} {{ env | to_json }} {{ rev | to_json }}{% endfor %}{% raw %}) .path.basename | default {% endraw %}{{ deploiment_repo_branch | to_json }}{% raw %} }}{% endraw %}'
+        repoURL: {{ legacy_deploiment_repo_url }}
+        targetRevision: '{% raw %}{{ index (dict{% endraw %}{% for env, rev in deploiment_env_revisions.items() %} {{ env | to_json }} {{ rev | to_json }}{% endfor %}{% raw %}) .path.basename | default {% endraw %}{{ 'main' | to_json }}{% raw %} }}{% endraw %}'
         path: charts/mairie360-stack
         helm:
           # releaseName = environment name: resources are prefixed
@@ -107,8 +135,43 @@ spec:
   # the environments of deploiment_auto_sync_envs ({{ deploiment_auto_sync_envs | join(', ') }}) get automated
   # sync; the others are synced by hand from Argo CD (the Application shows
   # OutOfSync until then). syncOptions apply to every environment.
+  # templatePatch also gives the environments of app_versions_envs their two sources.
+  # The sources are TWO DIFFERENT repositories, so the multi-source bug described above
+  # ("different revision of the same repository") cannot come back. global.versions is an inline
+  # value: it wins over the value files. manifest-generate-paths limits the renders to the
+  # commits that touch the chart, this environment's values or its App_versions folder.
   templatePatch: |
+    {%- raw %}
+    {{- if hasKey . "infra" }}
+    metadata:
+      annotations:
+        argocd.argoproj.io/manifest-generate-paths: "/deploiment/charts/mairie360-stack;/deploiment/clusters/_base;/deploiment/clusters/{% endraw %}{{ org_id }}{% raw %}/instances/{{ .path.basename }};/envs/{{ .path.basename }}"
+    {{- end }}{% endraw %}
+
     spec:
+      {%- raw %}
+      {{- if hasKey . "infra" }}
+      source: null
+      sources:
+        - repoURL: {% endraw %}{{ deploiment_repo_url }}{% raw %}
+
+          targetRevision: {{ if eq .path.basename "dev" }}{% endraw %}{{ deploiment_repo_branch | to_json }}{% raw %}{{ else }}{{ .infra | quote }}{{ end }}
+          path: deploiment/charts/mairie360-stack
+          helm:
+            releaseName: {{ .path.basename | quote }}
+            ignoreMissingValueFiles: true
+            valueFiles:
+              - ../../clusters/_base/{{ .path.basename }}.yaml
+              - ../../clusters/{% endraw %}{{ org_id }}{% raw %}/instances/{{ .path.basename }}/values.yaml
+              - $versions/envs/{{ .path.basename }}/secrets.yaml
+            values: {{ dict "global" (dict "versions" .services) | toJson | quote }}
+        - repoURL: {% endraw %}{{ app_versions_repo_url }}{% raw %}
+
+          targetRevision: {% endraw %}{{ app_versions_repo_branch }}{% raw %}
+
+          ref: versions
+      {{- end }}{% endraw %}
+
       syncPolicy:
         {%- raw %}
         {{- if has .path.basename (list{% endraw %}{% for env in deploiment_auto_sync_envs %} {{ env | to_json }}{% endfor %}{% raw %}) }}

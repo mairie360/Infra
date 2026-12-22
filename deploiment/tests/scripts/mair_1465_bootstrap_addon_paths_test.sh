@@ -10,7 +10,8 @@ cd "$(dirname "$0")/../.."
 fail=0
 check() { # dir-of-bootstrap-files
   local dir=$1 rc=0 p
-  for p in $(grep -hoE 'path: bootstrap/[A-Za-z0-9_/-]+' "$dir"/appsets/*.yaml | sed 's/path: //' | sort -u); do
+  grep -qE '^ +path: deploiment/bootstrap/' "$dir"/appsets/*.yaml || { echo "  FAIL  no AppSet reads deploiment/bootstrap/"; rc=1; }
+  for p in $(grep -hoE 'path: deploiment/bootstrap/[A-Za-z0-9_/-]+' "$dir"/appsets/*.yaml | sed 's#path: deploiment/##' | sort -u); do
     [ -d "$p" ] || [ -d "$dir/${p#bootstrap/}" ] || { echo "  FAIL  $p is read by an AppSet but does not exist"; rc=1; }
   done
   # Comments may still tell the history; only manifest lines count.
@@ -30,7 +31,7 @@ spec:
   template:
     spec:
       source:
-        path: bootstrap/addons/ingress-nginx
+        path: deploiment/bootstrap/addons/ingress-nginx
 YAML
 if check "$tmp" >/dev/null; then echo "  FAIL  the old ingress-nginx AppSet was not caught"; fail=1
 else echo "  OK    an AppSet reading the removed ingress-nginx chart is caught"; fi

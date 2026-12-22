@@ -11,35 +11,42 @@ metadata:
   namespace: argocd
 spec:
   goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
   # MAIR-710: deleting this ApplicationSet, or a cluster leaving its
   # generator, removes the Application only, never the add-on on the instance
   # (CRDs included: deleting the SealedSecret CRD would delete every Secret).
   syncPolicy:
     preserveResourcesOnDeletion: true
   generators:
-    - clusters:
-        # Instance clusters only (label set by ansible, role
-        # k8s_instance_link): the Argo CD machine itself (in-cluster,
-        # unlabelled) serves no public host.
-        selector:
-          matchLabels:
-            mairie360.fr/role: instance
-        values:
-          # Revision of this repo the machine follows: the annotation ansible
-          # writes on the Argo CD cluster Secret from deploiment_env_revisions
-          # (dev -> main, staging -> staging, prod -> prod), `main` when it
-          # is absent. Same expression in every bootstrap AppSet; see
-          # docs/adr/0002-environment-promotion.md.
-          revision: '{{ if .metadata.annotations }}{{ index .metadata.annotations "mairie360.fr/revision" | default "main" }}{{ else }}main{{ end }}'
+    # [CHANGEMENT] MAIR-1372: each instance cluster is paired with the versions.yaml of its
+    # environment in App_versions. The machine reads bootstrap/ of this repository at the `infra:`
+    # tag written there by a release (main for dev), like the instance chart: no environment
+    # branch and no cluster annotation. Same generator and targetRevision in every bootstrap
+    # AppSet (scripts/check-bootstrap-revisions.sh).
+    - matrix:
+        generators:
+          - clusters:
+              # Instance clusters only (label set by ansible, role
+              # k8s_instance_link): the Argo CD machine itself (in-cluster,
+              # unlabelled) serves no public host.
+              selector:
+                matchLabels:
+                  mairie360.fr/role: instance
+          - git:
+              repoURL: https://github.com/mairie360/App_versions.git
+              revision: main
+              requeueAfterSeconds: 60
+              files:
+                - path: 'envs/{{ index .metadata.labels "mairie360.fr/env" }}/versions.yaml'
   template:
     metadata:
       name: 'cert-manager-{{ .name }}'
     spec:
       project: mairie360-platform
       source:
-        repoURL: https://github.com/mairie360/Deploiment.git
-        targetRevision: '{{ .values.revision }}'
-        path: bootstrap/addons/cert-manager
+        repoURL: https://github.com/mairie360/Infra.git
+        targetRevision: '{{ if eq (index .metadata.labels "mairie360.fr/env") "dev" }}main{{ else }}{{ .infra }}{{ end }}'
+        path: deploiment/bootstrap/addons/cert-manager
         helm:
           releaseName: cert-manager
       destination:

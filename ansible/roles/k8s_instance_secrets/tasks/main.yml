@@ -45,9 +45,9 @@
     instance_ns: "mairie360-{{ env_name }}"
     instance_dir: "clusters/{{ org_id }}/instances/{{ env_name }}"
 
-- name: Check that the local Deploiment checkout exists
+- name: Check that the local folder of secrets.yaml exists
   ansible.builtin.stat:
-    path: "{{ deploiment_local_path }}/{{ instance_dir }}"
+    path: "{{ sealed_secrets_dest | dirname }}"
   delegate_to: localhost
   become: false
   register: local_instance_dir
@@ -56,9 +56,9 @@
   ansible.builtin.assert:
     that: local_instance_dir.stat.isdir | default(false)
     fail_msg: >-
-      {{ deploiment_local_path }}/{{ instance_dir }} does not exist on this
-      workstation. Clone Deploiment next to this repo or pass
-      -e deploiment_local_path=<path to the Deploiment checkout>.
+      {{ sealed_secrets_dest | dirname }} does not exist on this workstation. Clone
+      mairie360/App_versions next to this repository or pass
+      -e app_versions_local_path=<path to its checkout>.
 
 # --- kubeseal on the Argo CD machine -----------------------------------------
 
@@ -89,13 +89,50 @@
 
 # --- Deploiment checkout and instance state ----------------------------------
 
-- name: Refresh the Deploiment checkout on the Argo CD machine
+- name: Refresh the Infra checkout on the Argo CD machine
   ansible.builtin.git:
     repo: "{{ deploiment_repo_url }}"
-    dest: /opt/Deploiment
-    version: "{{ deploiment_repo_branch }}"
+    dest: "{{ infra_checkout_dir }}"
+    version: "{{ infra_checkout_version }}"
     force: true
+    umask: "0022"
   delegate_to: "{{ argocd_host }}"
+
+# [NOUVEAU] MAIR-1371: the committed secrets.yaml of an environment cut over to App_versions is
+# envs/<env>/secrets.yaml of that repository. seal-secrets.sh compares with it (it refuses to
+# generate a second signing key while the committed one has not reached the cluster), so it
+# takes the place of the copy of the Infra checkout.
+- name: Read the sealed secrets committed in App_versions
+  when: env_name in app_versions_envs
+  delegate_to: "{{ argocd_host }}"
+  block:
+    - name: Refresh the App_versions checkout on the Argo CD machine
+      ansible.builtin.git:
+        repo: "{{ app_versions_repo_url }}"
+        dest: /opt/App_versions
+        version: "{{ app_versions_repo_branch }}"
+        force: true
+        umask: "0022"
+
+    - name: Look for the sealed secrets of this environment
+      ansible.builtin.stat:
+        path: "/opt/App_versions/envs/{{ env_name }}/secrets.yaml"
+      register: app_versions_sealed
+
+    - name: Drop the copy of the Infra checkout
+      ansible.builtin.file:
+        path: "{{ deploiment_dir }}/{{ instance_dir }}/secrets.yaml"
+        state: absent
+
+    - name: Put the App_versions copy in its place
+      ansible.builtin.copy:
+        src: "/opt/App_versions/envs/{{ env_name }}/secrets.yaml"
+        dest: "{{ deploiment_dir }}/{{ instance_dir }}/secrets.yaml"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0644"
+      when: app_versions_sealed.stat.exists
 
 # Deployed by Argo CD (sealed-secrets-appset) once phase 3 labelled the
 # cluster: on a fresh instance this takes a few minutes.
@@ -112,7 +149,7 @@
 
 - name: Read the instance values
   ansible.builtin.slurp:
-    src: "/opt/Deploiment/{{ instance_dir }}/values.yaml"
+    src: "{{ deploiment_dir }}/{{ instance_dir }}/values.yaml"
   delegate_to: "{{ argocd_host }}"
   register: instance_values_raw
 
@@ -448,7 +485,7 @@
 - name: Seal the instance secrets (Deploiment/scripts/seal-secrets.sh)
   ansible.builtin.command:
     cmd: "./scripts/seal-secrets.sh {{ env_name }} {{ org_id }} {{ env_name }} {{ seal_extra_args }}"
-    chdir: /opt/Deploiment
+    chdir: "{{ deploiment_dir }}"
   environment:
     # Context named after the environment by phase 3 (k8s_instance_link).
     KUBECONFIG: "{{ instance_kubeconfig }}"
@@ -484,10 +521,10 @@
     that: seal_run.rc == 0
     fail_msg: "seal-secrets.sh exited with {{ seal_run.rc }}, see its output above."
 
-- name: Copy secrets.yaml back into the local Deploiment checkout
+- name: Copy secrets.yaml back into the local checkout
   ansible.builtin.fetch:
-    src: "/opt/Deploiment/{{ instance_dir }}/secrets.yaml"
-    dest: "{{ deploiment_local_path }}/{{ instance_dir }}/secrets.yaml"
+    src: "{{ deploiment_dir }}/{{ instance_dir }}/secrets.yaml"
+    dest: "{{ sealed_secrets_dest }}"
     flat: true
   delegate_to: "{{ argocd_host }}"
 
@@ -585,10 +622,8 @@
       - "RESTIC_PASSWORD ({{ generated_sources.restic_password }}): vault {{ vault_path }}/{{ vault_entries.restic_password }}"
       - "{{ admin_first_login_line[generated_sources.admin_password] }}"
       - "Sealing keys: vault {{ vault_path }}/{{ vault_entries.sealing_keys }}, one version per key"
-      - "Written: {{ deploiment_local_path }}/{{ instance_dir }}/secrets.yaml"
-      - "Argo CD deploys them once pushed to {{ deploiment_repo_branch }}:"
-      - "  cd {{ deploiment_local_path }} && git add {{ instance_dir }}/secrets.yaml && git commit -m 'chore({{ env_name }}): seal secrets' && git push"
-      - "{{ env_name }} follows the branch {{ deploiment_env_revisions[env_name] | default(deploiment_repo_branch) }}: unless that is {{ deploiment_repo_branch }}, promote the commit with the Promote workflow of Deploiment."
+      - "Written: {{ sealed_secrets_dest }}"
+      - "Argo CD deploys them once this file is on the main branch of {{ 'mairie360/App_versions' if env_name in app_versions_envs else 'mairie360/Deploiment (then its Promote)' }}."
   vars:
     admin_entry: "vault {{ vault_path }}/{{ vault_entries.admin_password }}"
     admin_first_login_line:

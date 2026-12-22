@@ -27,7 +27,7 @@ SECRET_NAME = re.compile(
     re.IGNORECASE,
 )
 # Names that match SECRET_NAME but only hold paths, existence checks or a Secret's resourceVersion (not its content).
-SAFE_NAMES = {"argocd_initial_secret", "hub_probe_secret_revision", "hub_probe_token_revision", "legacy_sealing_keys_dir", "local_instance_dir"}
+SAFE_NAMES = {"sealed_secrets_dest", "argocd_initial_secret", "hub_probe_secret_revision", "hub_probe_token_revision", "legacy_sealing_keys_dir", "local_instance_dir"}
 # Files that are secret when read (slurp).
 SECRET_FILE = re.compile(r"(private|k3s\.yaml|kube|secret|token|password|sealing)", re.IGNORECASE)
 # Templates rendered with a secret inside.

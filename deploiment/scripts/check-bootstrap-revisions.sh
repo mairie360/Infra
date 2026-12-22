@@ -10,10 +10,10 @@
 # ApplicationSet that targets instance machines (clusters generator selecting
 # mairie360.fr/role=instance) must:
 #
-#   - use goTemplate and compute `values.revision` from the Argo CD cluster
-#     annotation mairie360.fr/revision, falling back to `main`;
-#   - read every source from this repository, under bootstrap/, at
-#     '{{ .values.revision }}': no Helm repository (`chart:`), no fixed
+#   - use goTemplate and pair the cluster (matrix) with envs/<env>/versions.yaml of
+#     mairie360/App_versions, <env> being its mairie360.fr/env label (MAIR-1372);
+#   - read every source from this repository, under deploiment/bootstrap/, at the `infra:`
+#     tag of that file (main for dev): no Helm repository (`chart:`), no fixed
 #     revision, no `$values` ref to another revision.
 #
 # Also refuses a domain or an IP in cert-manager's AppSet and values (MAIR-157:
@@ -29,9 +29,10 @@ python3 - "$DIR" <<'PY'
 import glob, os, re, sys, yaml
 
 root = sys.argv[1]
-REPO = "https://github.com/mairie360/Deploiment.git"
-REVISION = "{{ .values.revision }}"
-ANNOTATION = "mairie360.fr/revision"
+REPO = "https://github.com/mairie360/Infra.git"
+VERSIONS_REPO = "https://github.com/mairie360/App_versions.git"
+VERSIONS_FILE = 'envs/{{ index .metadata.labels "mairie360.fr/env" }}/versions.yaml'
+REVISION = '{{ if eq (index .metadata.labels "mairie360.fr/env") "dev" }}main{{ else }}{{ .infra }}{{ end }}'
 failed = False
 
 
@@ -53,11 +54,22 @@ def selects_instances(sel):
 
 
 def targets_instances(spec):
+    """Top-level generators that select instance clusters, alone or in a matrix."""
     for gen in spec.get("generators") or []:
-        clusters = gen.get("clusters")
-        if clusters is not None and selects_instances(clusters.get("selector") or {}):
-            return clusters
+        for g in [gen] + list((gen.get("matrix") or {}).get("generators") or []):
+            if g.get("clusters") is not None and selects_instances(g["clusters"].get("selector") or {}):
+                return gen
     return None
+
+
+def reads_versions(gen):
+    """The cluster is paired with the versions.yaml of its environment."""
+    for g in (gen.get("matrix") or {}).get("generators") or []:
+        git = g.get("git") or {}
+        if (git.get("repoURL") == VERSIONS_REPO and git.get("revision") == "main"
+                and [f.get("path") for f in git.get("files") or []] == [VERSIONS_FILE]):
+            return True
+    return False
 
 
 seen = 0
@@ -67,16 +79,15 @@ for path in sorted(appsets):
         if not doc or doc.get("kind") != "ApplicationSet":
             continue
         spec = doc.get("spec") or {}
-        clusters = targets_instances(spec)
-        if clusters is None:
+        generator = targets_instances(spec)
+        if generator is None:
             continue
         seen += 1
         name = doc["metadata"]["name"]
         if spec.get("goTemplate") is not True:
             err(path, f"{name}: goTemplate must be true (the revision expression is a Go template)")
-        rev = str((clusters.get("values") or {}).get("revision", ""))
-        if ANNOTATION not in rev or '"main"' not in rev:
-            err(path, f"{name}: values.revision must read the {ANNOTATION} cluster annotation, `main` when absent")
+        if not reads_versions(generator):
+            err(path, f"{name}: the clusters generator must be paired (matrix) with {VERSIONS_FILE} of App_versions")
         tspec = (doc.get("spec") or {}).get("template", {}).get("spec", {})
         sources = list(tspec.get("sources") or [])
         if tspec.get("source"):
@@ -92,8 +103,8 @@ for path in sorted(appsets):
             if str(src.get("targetRevision")) != REVISION:
                 err(path, f"{name}: targetRevision {src.get('targetRevision')!r} "
                           f"must be '{REVISION}' (the machine's revision)")
-            if not str(src.get("path", "")).startswith("bootstrap/"):
-                err(path, f"{name}: path {src.get('path')!r} is outside bootstrap/")
+            if not str(src.get("path", "")).startswith("deploiment/bootstrap/"):
+                err(path, f"{name}: path {src.get('path')!r} is outside deploiment/bootstrap/")
 
 if seen == 0:
     err(os.path.join(root, "appsets"), "no ApplicationSet targets the instance machines")
@@ -112,7 +123,7 @@ for path in (os.path.join(root, "appsets", "cert-manager-appset.yaml"),
     if os.path.exists(path):
         for n, line in enumerate(open(path), 1):
             text = line.split("#", 1)[0] if not line.lstrip().startswith("#") else line
-            text = text.replace(REPO, "")
+            text = text.replace(REPO, "").replace(VERSIONS_REPO, "")
             hosts = [h for h in hostname.findall(text) if not FILE_EXT.search(h)]
             if hosts or ipv4.search(text) or ipv6.search(text):
                 err(path, f"line {n}: cert-manager's AppSet and values must name no host and no IP "
