@@ -16,6 +16,10 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    working-directory: deploiment
+
 jobs:
   note:
     name: Publish the release note

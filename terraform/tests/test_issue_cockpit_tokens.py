@@ -2,7 +2,7 @@
 
 python3 -m unittest discover -s tests
 
-scw and scripts/tf.sh are stubbed: nothing reaches Scaleway.
+scw is stubbed: nothing reaches Scaleway.
 """
 
 import os
@@ -14,12 +14,6 @@ import textwrap
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-
-FAKE_TF = textwrap.dedent("""\
-    #!/usr/bin/env bash
-    [ "$*" = "orgs/mairie360 output -json instances" ] || { echo "unexpected tf.sh $*" >&2; exit 9; }
-    echo '{"dev": {}, "prod": {}}'
-""")
 
 FAKE_SCW = textwrap.dedent("""\
     #!/usr/bin/env bash
@@ -41,11 +35,11 @@ class IssueCockpitTokens(unittest.TestCase):
     def setUp(self):
         self.work = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.work)
-        for d in ("scripts", "orgs/mairie360", "bin"):
+        for d in ("scripts", "orgs/mairie360/envs/dev", "orgs/mairie360/envs/prod", "bin"):
             (self.work / d).mkdir(parents=True)
         shutil.copy(REPO / "scripts/issue-cockpit-tokens.sh", self.work / "scripts")
         (self.work / "orgs/mairie360/terraform.tfvars").write_text('project_id = "proj-1"\n')
-        for path, body in ((self.work / "scripts/tf.sh", FAKE_TF), (self.work / "bin/scw", FAKE_SCW)):
+        for path, body in ((self.work / "bin/scw", FAKE_SCW),):
             path.write_text(body)
             path.chmod(0o755)
         self.calls = self.work / "calls"

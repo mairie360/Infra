@@ -12,6 +12,7 @@ import re
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+ENVS = ("dev", "staging", "prod")
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 
 
@@ -41,14 +42,19 @@ def top_keys(body):
 
 class Imports(unittest.TestCase):
     def test_mairie360_adopts_its_five_console_machines(self):
-        text = (REPO / "orgs/mairie360/terraform.tfvars").read_text()
-        instances = top_keys(block(text, "instances"))
-        imported = block(text, "imported_machines")
-        # The n8n machine is adopted too, but is not an instance.
-        self.assertEqual(set(top_keys(imported)), set(instances) | {"argocd", "n8n"})
-        for line in imported.strip().splitlines():
+        group = (REPO / "orgs/mairie360/terraform.tfvars").read_text()
+        imported = block(group, "imported_machines")
+        self.assertEqual(top_keys(imported), ["argocd", "n8n"], "the instances are imported by envs/<env>/")
+        entries = imported.strip().splitlines()
+        for env in ENVS:
+            text = (REPO / f"orgs/mairie360/envs/{env}/terraform.tfvars").read_text()
+            entries.append(re.search(r"^imported_machine = (.*)$", text, re.M).group(1))
+        for line in entries:
             for field in ("server_id", "ipv4_id", "ipv6_id"):
                 self.assertRegex(line, rf'{field}\s*=\s*"{UUID}"', line)
+        ids = re.findall(UUID, "\n".join(entries))
+        self.assertEqual(len(ids), len(set(ids)), "an id is imported by one root only")
+        self.assertEqual(len(ids), 15)
 
     def test_block_reader(self):
         body = block('a = { x = { y = 1 }\n z = 2 }\nb = 3\n', "a")

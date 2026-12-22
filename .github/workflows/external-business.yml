@@ -21,6 +21,10 @@ concurrency:
   group: external-business
   cancel-in-progress: false
 
+defaults:
+  run:
+    working-directory: deploiment
+
 jobs:
   business:
     name: business logic and no-session abuse on staging (announced window)
@@ -49,5 +53,5 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: external-business
-          path: report/
+          path: deploiment/report/
           retention-days: 400

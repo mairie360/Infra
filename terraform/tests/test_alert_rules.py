@@ -148,8 +148,8 @@ FAKE_TF = textwrap.dedent("""\\
     #!/usr/bin/env bash
     case "$*" in
       "orgs/mairie360 output -json probes") echo '{"metrics_url": "https://probes.example/"}' ;;
-      "orgs/mairie360 output -json instances")
-        echo '{"dev": {"cockpit_metrics_url": "https://dev.example"}, "prod": {"cockpit_metrics_url": "https://prod.example"}}' ;;
+      "orgs/mairie360/envs/dev output -json instance") echo '{"cockpit_metrics_url": "https://dev.example"}' ;;
+      "orgs/mairie360/envs/prod output -json instance") echo '{"cockpit_metrics_url": "https://prod.example"}' ;;
       *) echo "unexpected tf.sh $*" >&2; exit 9 ;;
     esac
 """)
@@ -171,7 +171,7 @@ class PushAlertRules(unittest.TestCase):
     def setUp(self):
         self.work = pathlib.Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.work)
-        for d in ("scripts", "orgs/mairie360", "bin", "alerts/group", "alerts/instance"):
+        for d in ("scripts", "orgs/mairie360/envs/dev", "orgs/mairie360/envs/prod", "bin", "alerts/group", "alerts/instance"):
             (self.work / d).mkdir(parents=True)
         shutil.copy(REPO / "scripts/push-alert-rules.sh", self.work / "scripts")
         (self.work / "alerts/group/probes.yml").write_text("name: external-probe\nrules: []\n")
@@ -189,24 +189,33 @@ class PushAlertRules(unittest.TestCase):
         return subprocess.run(["bash", str(self.work / "scripts/push-alert-rules.sh"), *args],
                               env=full, capture_output=True, text=True)
 
-    def test_group_rules_to_the_probes_source_instance_rules_to_each_instance(self):
-        result = self.run_script("mairie360")
+    def test_the_group_root_pushes_the_group_rules_only(self):
+        result = self.run_script("orgs/mairie360")
         self.assertEqual(result.returncode, 0, result.stderr)
         calls = self.calls.read_text()
         self.assertIn("POST https://probes.example/prometheus/config/v1/rules/probes\nname: external-probe", calls)
-        self.assertIn("POST https://dev.example/prometheus/config/v1/rules/backups\nname: backups-dev", calls)
-        self.assertIn("POST https://prod.example/prometheus/config/v1/rules/backups\nname: backups-prod", calls)
+        self.assertNotIn("backups", calls)
         self.assertIn("TOKEN X-Auth-Token: iam-secret", calls)
         self.assertNotIn("iam-secret", result.stdout + result.stderr)
 
+    def test_an_environment_root_only_touches_its_own_ruler(self):
+        """MAIR-1410: applying staging pushes nothing to prod."""
+        result = self.run_script("orgs/mairie360/envs/dev")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls.read_text()
+        self.assertIn("POST https://dev.example/prometheus/config/v1/rules/backups\nname: backups-dev", calls)
+        self.assertNotIn("prod.example", calls)
+        self.assertNotIn("probes.example", calls)
+
     def test_a_refused_push_fails_the_run(self):
-        result = self.run_script("mairie360", FAIL_URL="prod.example")
+        result = self.run_script("orgs/mairie360/envs/prod", FAIL_URL="prod.example")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("ruler answered 500", result.stderr)
 
-    def test_needs_the_key_and_a_known_org(self):
-        self.assertNotEqual(self.run_script("mairie360", SCW_SECRET_KEY="").returncode, 0)
-        self.assertEqual(self.run_script("nope").returncode, 2)
+    def test_needs_the_key_and_a_known_root(self):
+        self.assertNotEqual(self.run_script("orgs/mairie360", SCW_SECRET_KEY="").returncode, 0)
+        for root in ("nope", "orgs/nope", "orgs/mairie360/envs/nope", "../orgs/mairie360"):
+            self.assertEqual(self.run_script(root).returncode, 2, root)
 
 
 if __name__ == "__main__":

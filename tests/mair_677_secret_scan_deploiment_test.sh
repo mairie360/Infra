@@ -1,17 +1,22 @@
 #!/usr/bin/env bash
 # MAIR-677: a GitHub PAT was committed in clear (pullSecretData, 446103e) and
 # stayed readable in this public repo's history. The CI `secret-scan` job runs
-# Gitleaks with .gitleaks.toml on every new commit: it must block a PAT or a
+# Gitleaks with the rules of mairie360/CICD on every new commit: it must block a PAT or a
 # plain Secret, including inside an instance's secrets.yaml, and must let the
 # SealedSecret ciphertext written by scripts/seal-secrets.sh through.
 # Needs docker (preinstalled on GitHub runners).
 set -uo pipefail
 
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 # Same image as mairie360/CICD actions/security/gitleaks (bump both together).
 IMAGE="zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f"
 FAILED=0
 WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+# The rules are the built-in ones of the pinned action: this repository has none of its own
+# (.github/workflows/ci.yml refuses one).
+CICD_REF=$(sed -n 's#.*uses: mairie360/CICD/actions/security/gitleaks@\([^ ]*\).*#\1#p' "$ROOT/.github/workflows/ci.yml")
+curl -sSfL --retry 3 -o "$WORK/gitleaks.toml" \
+  "https://raw.githubusercontent.com/mairie360/CICD/$CICD_REF/actions/security/gitleaks/gitleaks.toml" || exit 1
 
 # Fake values built at runtime so this file itself never matches a rule, and
 # derived from fixed seeds (not /dev/urandom) so the result never depends on a
@@ -32,7 +37,7 @@ short_ag="Ag$(alnum short 120)"
 scan() { # scan <expected: clean|leak> <label> <file> <content>
   local repo="$WORK/$RANDOM$RANDOM"
   mkdir -p "$repo/$(dirname "$3")"
-  cp "$ROOT/.gitleaks.toml" "$repo/"
+  cp "$WORK/gitleaks.toml" "$repo/.gitleaks.toml"
   printf '%s\n' "$4" > "$repo/$3"
   git -C "$repo" init -q
   git -C "$repo" -c user.name=t -c user.email=t@t add -A

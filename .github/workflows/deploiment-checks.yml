@@ -1,16 +1,16 @@
-name: Helm CI/CD
+# Checks of deploiment/ (called by ci.yml when it changes, and by release.yml on the exact
+# tree that is about to reach staging or prod).
+name: Deploiment checks
 
 on:
-  push:
-    # staging: argocd-image-updater commits its image tags there (MAIR-444).
-    branches: [ main, develop, staging ]
-  pull_request:
-  # Called by promote.yaml to re-run every check on the exact commit that is
-  # about to reach staging or prod.
   workflow_call:
     inputs:
       ref:
         description: Commit to validate (default is the triggering ref)
+        type: string
+        default: ""
+      tree:
+        description: Artifact holding the deploiment/ tree to validate instead of the commit's (release.yml, scripts/release_tree.py)
         type: string
         default: ""
 
@@ -19,29 +19,11 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    working-directory: deploiment
+
 jobs:
-  # Blocks any new commit that adds a secret (MAIR-677: a GHCR PAT stayed
-  # readable in this public repo's history). Rules: .gitleaks.toml, which only
-  # lets SealedSecret ciphertext through.
-  # Skipped when promote.yaml calls this workflow: a promotion only
-  # fast-forwards to a commit already on main, which this job scanned on push,
-  # and the shared action scans the caller's GITHUB_SHA, not `inputs.ref`.
-  secret-scan:
-    name: Secret scan (Gitleaks)
-    if: ${{ inputs.ref == '' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Run Gitleaks on the new commits
-        uses: mairie360/CICD/actions/security/gitleaks@v5.14.3
-
   # =========================
   # 🧱 JOB 1 : Validation & Qualité
   # =========================
@@ -53,6 +35,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - name: Fetch the released tree
+        if: inputs.tree != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: ${{ inputs.tree }}
+          path: ${{ runner.temp }}
+
+      - name: Check out the released tree
+        if: inputs.tree != ''
+        run: |
+          rm -rf ./clusters && tar -xzf "$RUNNER_TEMP/tree.tar.gz" clusters
 
       - name: Setup Helm
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
@@ -216,35 +211,3 @@ jobs:
 
       - name: Script tests
         run: for t in tests/scripts/*_test.sh; do echo "== $t"; "$t" || exit 1; done
-
-  # # =========================
-  # # ⚙️ JOB 2 : Tests Fonctionnels (Matrix)
-  # # =========================
-  # helm-tests:
-  #   name: Functional Tests
-  #   needs: helm-validation
-  #   runs-on: ubuntu-latest
-  #   strategy:
-  #     matrix:
-  #       component: [database, redis, full] # On parallélise pour gagner du temps
-  #   steps:
-  #     - name: Checkout repository
-  #       uses: actions/checkout@v4
-
-  #     - name: Start Minikube
-  #       uses: medyagh/setup-minikube@latest
-  #       with:
-  #         memory: 6g
-  #         cpus: 2
-
-  #     - name: Deploy & Test ${{ matrix.component }}
-  #       run: |
-  #         # Logique simplifiée : on déploie selon le composant de la matrix
-  #         # Utilisation des fichiers de values réels de ton repo
-  #         helm upgrade --install mairie360-${{ matrix.component }} ./charts/mairie360-stack \
-  #           -f ./clusters/local/dev/values.yaml \
-  #           --set ${{ matrix.component }}.enabled=true \
-  #           -n test --create-namespace
-          
-  #         kubectl wait --for=condition=Ready pods --all -n test --timeout=300s
-  #         helm test mairie360-${{ matrix.component }} -n test

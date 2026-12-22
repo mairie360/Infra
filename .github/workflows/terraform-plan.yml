@@ -1,14 +1,15 @@
-# terraform plan of every group on each pull request (MAIR-803), posted on the PR.
+# terraform plan of every root of terraform/orgs/ on a pull request that touches terraform/
+# (MAIR-803), posted on the PR. Called by ci.yml.
 #
 # Environment `infra-plan`: SCW_ACCESS_KEY / SCW_SECRET_KEY of the IAM application
-# mairie360-ci-terraform-plan (iam/), read-only on the group's project. It reads
+# mairie360-ci-terraform-plan (terraform/iam/), read-only on the group's project. It reads
 # the state and the resources, never a secret value, and writes nothing. Pull
 # requests from forks get no secret: the job is then skipped.
-# bootstrap/ and iam/ are applied from a workstation only (README) and not planned here.
+# bootstrap/ and iam/ are applied from a workstation only (terraform/README.md) and not planned here.
 name: Plan
 
 on:
-  pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -16,6 +17,10 @@ permissions:
 concurrency:
   group: plan-${{ github.event.pull_request.number }}
   cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: terraform
 
 jobs:
   plan:
@@ -29,7 +34,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        root: [orgs/mairie360]
+        # The group, then one root per environment (MAIR-1410).
+        root: [orgs/mairie360, orgs/mairie360/envs/dev, orgs/mairie360/envs/staging, orgs/mairie360/envs/prod]
     env:
       SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
       SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}

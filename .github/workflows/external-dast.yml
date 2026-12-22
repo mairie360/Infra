@@ -25,6 +25,10 @@ concurrency:
   group: external-dast
   cancel-in-progress: false
 
+defaults:
+  run:
+    working-directory: deploiment
+
 jobs:
   dast:
     name: active DAST on staging (announced window)
@@ -107,10 +111,12 @@ jobs:
 
       - name: Aggregate and gate
         run: |
+          shopt -s nullglob
+          reports=()
+          for f in reports/zap-*.json; do reports+=(--zap "$f"); done
+          for f in reports/testssl-*.json; do reports+=(--testssl "$f"); done
           python3 security/external/dast/dast.py --out-dir reports \
-            $(ls reports/zap-*.json 2>/dev/null | sed 's/^/--zap /') \
-            $(ls reports/testssl-*.json 2>/dev/null | sed 's/^/--testssl /') \
-            --sqlmap reports/sqlmap.log
+            "${reports[@]}" --sqlmap reports/sqlmap.log
 
       - name: Job summary
         if: always()
@@ -122,5 +128,5 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: external-dast
-          path: reports/
+          path: deploiment/reports/
           retention-days: 400

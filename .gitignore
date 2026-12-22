@@ -1,15 +1,14 @@
-.terraform/
-*.tfstate
-*.tfstate.*
-*.tfplan
-tfplan
-crash.log
-crash.*.log
-# Local backend of scripts/bootstrap.sh's first run, and any personal override.
-*_override.tf
-*_override.tf.json
-.terraformrc
-terraform.rc
-# A module has no lock file: the roots pin the provider.
-modules/**/.terraform.lock.hcl
+# Each component also has its own .gitignore (terraform/, ansible/, deploiment/).
 __pycache__/
+*.log
+.env
+# The real inventory holds the public addresses of the machines, and this repository is
+# public (MAIR-708): ignored here too, whatever ansible/.gitignore becomes.
+/ansible/inventory/hosts.yml
+
+# Working folders of the release workflows (.github/actions/release-tree).
+/app_versions/
+/app_versions_write/
+/release-plan/
+/release-tree/
+/tree.tar.gz

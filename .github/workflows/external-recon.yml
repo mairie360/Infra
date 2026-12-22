@@ -27,6 +27,10 @@ concurrency:
   group: external-recon
   cancel-in-progress: false
 
+defaults:
+  run:
+    working-directory: deploiment
+
 jobs:
   when:
     name: first Monday of the month or manual run
@@ -36,10 +40,13 @@ jobs:
       run: ${{ steps.day.outputs.run }}
     steps:
       - id: day
+        working-directory: .
         env:
           EVENT: ${{ github.event_name }}
+          # Until mairie360/Deploiment is archived (MAIR-1373) its own schedule still runs.
+          DEPLOIMENT_RETIRED: ${{ vars.DEPLOIMENT_RETIRED }}
         run: |
-          if [ "$EVENT" != schedule ] || [ "$(date -u +%-d)" -le 7 ]; then
+          if [ "$EVENT" != schedule ] || { [ "$DEPLOIMENT_RETIRED" = true ] && [ "$(date -u +%-d)" -le 7 ]; }; then
             echo run=true >> "$GITHUB_OUTPUT"
           else
             echo run=false >> "$GITHUB_OUTPUT"
@@ -66,7 +73,7 @@ jobs:
         run: |
           mkdir -p previous
           # The newest earlier run that uploaded a report (skipped Mondays have none).
-          for run_id in $(gh run list -R "$GITHUB_REPOSITORY" --workflow external-recon.yaml --status completed \
+          for run_id in $(gh run list -R "$GITHUB_REPOSITORY" --workflow external-recon.yml --status completed \
               --limit 30 --json databaseId --jq '.[].databaseId'); do
             [ "$run_id" = "$GITHUB_RUN_ID" ] && continue
             if gh run download "$run_id" -R "$GITHUB_REPOSITORY" -n external-recon -D previous 2>/dev/null; then
@@ -95,6 +102,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: external-recon
-          path: report/
+          path: deploiment/report/
           retention-days: 400
           if-no-files-found: ignore

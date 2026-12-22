@@ -212,7 +212,7 @@ class Note(Fixture):
 
 class Wiring(unittest.TestCase):
     def setUp(self):
-        self.text = (ROOT / ".github" / "workflows" / "promote.yaml").read_text(encoding="utf-8")
+        self.text = (ROOT.parent / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
 
     def job(self, name):
         start = self.text.index("\n  {}:\n".format(name))
@@ -221,18 +221,19 @@ class Wiring(unittest.TestCase):
 
     def test_MAIR_322_prod_promotion_runs_the_gate_on_the_promoted_commit(self):
         job = self.job("rgaa-global")
-        self.assertIn("if: inputs.target == 'prod' && !inputs.rollback && needs.resolve.outputs.changed == 'true'", job)
-        self.assertIn("ref: ${{ needs.resolve.outputs.promoted }}", job)
+        self.assertIn("if: inputs.target == 'prod' && needs.plan.outputs.changed == 'true'", job)
+        self.assertIn("uses: ./.github/actions/release-tree", job)
+        self.assertIn("working-directory: release-tree", job)
         self.assertIn("./scripts/rgaa-global.py gate --values clusters/_base/prod.yaml", job)
         self.assertNotIn("environment:", job)
 
     def test_MAIR_322_a_failed_gate_keeps_prod_where_it_is(self):
-        promote = self.job("promote")
-        self.assertIn("rgaa-global", re.search(r"needs: \[(.+)\]", promote).group(1))
-        self.assertIn("&& needs.rgaa-global.result != 'failure'", promote)
+        approve = self.job("approve")
+        self.assertIn("rgaa-global", re.search(r"needs: \[(.+)\]", approve).group(1))
+        self.assertIn("&& needs.rgaa-global.result == 'success'", approve)
 
     def test_MAIR_322_the_note_workflow_publishes_a_release_and_no_commit(self):
-        text = (ROOT / ".github" / "workflows" / "release-note.yml").read_text(encoding="utf-8")
+        text = (ROOT.parent / ".github" / "workflows" / "release-note.yml").read_text(encoding="utf-8")
         self.assertIn("workflow_dispatch:", text)
         self.assertIn("./scripts/rgaa-global.py note", text)
         self.assertIn('tag="platform-v$VERSION"', text)
@@ -249,7 +250,7 @@ class Mair1204Exception(unittest.TestCase):
     release. The minimum stays 50 % unless a promotion lowers it with a reason."""
 
     def setUp(self):
-        self.text = (ROOT / ".github" / "workflows" / "promote.yaml").read_text(encoding="utf-8")
+        self.text = (ROOT.parent / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
         step = self.text.split("- name: Global RGAA rate of the prod fronts", 1)[1]
         script = step.split("run: |\n", 1)[1]
         lines = []

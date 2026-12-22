@@ -1,9 +1,9 @@
 # Spoofed e-mail test of the external attack campaigns, monthly and on demand.
 #
-#   1. creates the attack source (attack-source/, project mairie360-attack) with spoof_test:
+#   1. creates the attack source (terraform/attack-source/, project mairie360-attack) with spoof_test:
 #      SMTP egress open, and at boot it sends one e-mail with a forged From: in
 #      mairie360-eip.fr to the Resend inbox of mairie360.fr;
-#   2. scripts/spoof-check.py checks the published DMARC policy (quarantine or reject) and
+#   2. terraform/scripts/spoof-check.py checks the published DMARC policy (quarantine or reject) and
 #      that Resend judged the e-mail dmarc=fail;
 #   3. destroys the server whatever happened (the reserved IP and the security group stay,
 #      the security group back to Scaleway's SMTP block).
@@ -32,6 +32,10 @@ env:
   TF_IN_AUTOMATION: "1"
   FROM_DOMAIN: mairie360-eip.fr
 
+defaults:
+  run:
+    working-directory: terraform
+
 jobs:
   when:
     name: first Monday of the month or manual run
@@ -41,6 +45,7 @@ jobs:
       run: ${{ steps.day.outputs.run }}
     steps:
       - id: day
+        working-directory: .
         env:
           EVENT: ${{ github.event_name }}
         run: |

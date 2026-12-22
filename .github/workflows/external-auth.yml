@@ -22,6 +22,10 @@ concurrency:
   group: external-auth
   cancel-in-progress: false
 
+defaults:
+  run:
+    working-directory: deploiment
+
 jobs:
   when:
     name: first Monday of the month or manual run
@@ -31,10 +35,13 @@ jobs:
       run: ${{ steps.day.outputs.run }}
     steps:
       - id: day
+        working-directory: .
         env:
           EVENT: ${{ github.event_name }}
+          # Until mairie360/Deploiment is archived (MAIR-1373) its own schedule still runs.
+          DEPLOIMENT_RETIRED: ${{ vars.DEPLOIMENT_RETIRED }}
         run: |
-          if [ "$EVENT" != schedule ] || [ "$(date -u +%-d)" -le 7 ]; then
+          if [ "$EVENT" != schedule ] || { [ "$DEPLOIMENT_RETIRED" = true ] && [ "$(date -u +%-d)" -le 7 ]; }; then
             echo run=true >> "$GITHUB_OUTPUT"
           else
             echo run=false >> "$GITHUB_OUTPUT"
@@ -68,5 +75,5 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: external-auth
-          path: report/
+          path: deploiment/report/
           retention-days: 400

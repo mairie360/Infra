@@ -1,0 +1,164 @@
+# CI of the platform's infrastructure (MAIR-1370). A pull request only runs the checks of the
+# folders it touches (scripts/changed_components.py):
+#
+#   terraform/   fmt, validate, terraform test, security scans, scripts, live read-only plan
+#   ansible/     ansible-checks.yml
+#   deploiment/  deploiment-checks.yml, and the Kind + Cilium suite deploiment-e2e.yml
+#
+# `gate` always runs and is the only check the ruleset of main requires ("CI gate"): it fails when
+# any job failed or was cancelled, and accepts those left out.
+name: CI
+
+on:
+  push:
+    branches: [main]  # other branches are covered by the pull_request run
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect the touched components
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      terraform: ${{ steps.detect.outputs.terraform }}
+      ansible: ${{ steps.detect.outputs.ansible }}
+      deploiment: ${{ steps.detect.outputs.deploiment }}
+      e2e: ${{ steps.detect.outputs.e2e }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: detect
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: ./scripts/changed_components.py | tee -a "$GITHUB_OUTPUT"
+
+  secret-scan:
+    # MAIR-677: this repository is public. Gitleaks fails this job when a new commit adds a
+    # secret. Its rules are the built-in ones of mairie360/CICD (defaults, SealedSecret
+    # ciphertext of the instances let through): a file of this repository could let a commit
+    # silence its own secret, so there is none.
+    name: Secret scan (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: No Gitleaks override in the repository
+        run: |
+          found=$(git ls-files '*.gitleaks.toml' '*.gitleaksignore')
+          if [ -n "$found" ]; then
+            echo "::error::$found would let a commit silence the secret scan (MAIR-677)"
+            exit 1
+          fi
+      - name: Run Gitleaks on the new commits
+        uses: mairie360/CICD/actions/security/gitleaks@dbc2b866df6c988ece260dd087fb4b08db76b299 # v6.9.0
+      - name: Check the scan rules (blocks tokens and keys, lets ciphertext through)
+        run: |
+          bash tests/mair_677_secret_scan_ansible_test.sh
+          bash tests/mair_677_secret_scan_deploiment_test.sh
+
+  repository:
+    name: Workflows, layout and release scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install PyYAML
+        run: python3 -m pip install --user pyyaml==6.0.3
+      - name: Tests of the repository
+        run: python3 -m unittest discover -s tests -v
+      - name: CI actions and tools are pinned (MAIR-686)
+        run: bash tests/mair_686_ci_pins_test.sh
+      - name: Lint the workflows
+        run: docker run --rm -v "$PWD:/repo:ro" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+
+  terraform:
+    needs: changes
+    if: needs.changes.outputs.terraform == 'true'
+    uses: mairie360/CICD/.github/workflows/terraform_cicd.yml@dbc2b866df6c988ece260dd087fb4b08db76b299 # v6.9.0
+    with:
+      cicd_version: dbc2b866df6c988ece260dd087fb4b08db76b299 # v6.9.0
+      iac_path: terraform
+      roots: >-
+        ["terraform/attack-source", "terraform/bootstrap", "terraform/iam",
+        "terraform/modules/instance", "terraform/modules/machine", "terraform/orgs/mairie360",
+        "terraform/orgs/mairie360/envs/dev", "terraform/orgs/mairie360/envs/staging",
+        "terraform/orgs/mairie360/envs/prod"]
+    secrets:
+      N8N_WEBHOOK_SECRET: ${{ secrets.N8N_WEBHOOK_SECRET }}
+
+  terraform-scripts:
+    # Machines and secrets are imported or protected, never recreated: every
+    # resource keeps prevent_destroy. Also tests scripts/*.sh with stubbed
+    # terraform and scw.
+    name: Every resource has prevent_destroy, scripts tests
+    needs: changes
+    if: needs.changes.outputs.terraform == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check prevent_destroy
+        run: python3 tests/check_prevent_destroy.py
+      - name: Install PyYAML (workflow tests)
+        run: python3 -m pip install --user pyyaml==6.0.3
+      - name: Unit tests of the check and the scripts
+        run: python3 -m unittest discover -s tests -v
+
+  terraform-plan:
+    needs: changes
+    if: >-
+      needs.changes.outputs.terraform == 'true' && github.event_name == 'pull_request'
+      && github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      pull-requests: write # the plan comment
+    uses: ./.github/workflows/terraform-plan.yml
+
+  ansible:
+    needs: changes
+    if: needs.changes.outputs.ansible == 'true'
+    uses: ./.github/workflows/ansible-checks.yml
+
+  deploiment:
+    needs: changes
+    if: needs.changes.outputs.deploiment == 'true'
+    uses: ./.github/workflows/deploiment-checks.yml
+
+  deploiment-e2e:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
+    uses: ./.github/workflows/deploiment-e2e.yml
+
+  gate:
+    name: CI gate
+    if: always()
+    needs: [changes, secret-scan, repository, terraform, terraform-scripts, terraform-plan, ansible, deploiment, deploiment-e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: No job failed
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          jq -r 'to_entries[] | "\(.key): \(.value.result)"' <<< "$RESULTS" | tee -a "$GITHUB_STEP_SUMMARY"
+          # Only the component jobs may be skipped (folder not touched).
+          jq -e '(.changes.result == "success") and (."secret-scan".result == "success") and (.repository.result == "success")
+                 and all(.[]; .result == "success" or .result == "skipped")' <<< "$RESULTS" > /dev/null \
+            || { echo "::error::a check failed or was cancelled"; exit 1; }

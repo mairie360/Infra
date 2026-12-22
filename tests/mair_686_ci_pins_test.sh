@@ -3,11 +3,11 @@
 # release asset.
 #   - every third-party action is pinned by full commit SHA, with its tag in a
 #     comment (`@<sha> # v7`); our own mairie360/* refs and ./ actions keep tags;
-#   - cicd.yaml runs with a read-only token;
+#   - the CI workflows run with a read-only token;
 #   - every tool downloaded with curl is checked against a SHA256 before use:
 #     no `curl | tar`, no `--verify=false`, one `sha256sum -c` per download.
 set -uo pipefail
-ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORKFLOWS="$ROOT/.github/workflows"
 
 FAILED=0
@@ -19,8 +19,10 @@ unpinned=$(grep -nE '^[[:space:]]*(- )?uses:' "$WORKFLOWS"/*.y*ml \
 [ -n "$unpinned" ] && echo "$unpinned"
 check "third-party actions pinned by SHA with their tag in a comment" '[ -z "$unpinned" ]'
 
-check "cicd.yaml: read-only token for every job" \
-  'grep -Pzq "\npermissions:\n  contents: read\n" "$WORKFLOWS/cicd.yaml"'
+for f in ci deploiment-checks deploiment-e2e ansible-checks terraform-plan terraform-apply; do
+  check "$f.yml: read-only token for every job" \
+    'grep -Pzq "\npermissions:\n  contents: read\n" "$WORKFLOWS/$f.yml"'
+done
 
 check "no download piped into tar or a shell" \
   '! grep -nE "curl[^|]*\|[[:space:]]*(sudo )?(tar|sh|bash)" "$WORKFLOWS"/*.y*ml'

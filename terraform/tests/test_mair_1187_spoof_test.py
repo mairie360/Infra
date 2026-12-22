@@ -68,7 +68,7 @@ class Polling(unittest.TestCase):
 
 class Workflow(unittest.TestCase):
     def setUp(self):
-        self.wf = yaml.safe_load((REPO / ".github/workflows/spoof-test.yml").read_text())
+        self.wf = yaml.safe_load((REPO.parent / ".github/workflows/spoof-test.yml").read_text())
         self.job = self.wf["jobs"]["spoof"]
 
     def test_mair_1187_main_only_in_its_own_environment(self):
