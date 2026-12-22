@@ -46,9 +46,4 @@ run "one_probes_source_and_a_protected_hub_token_secret" {
     condition     = output.probes.metrics_endpoint == "https://abcd.metrics.cockpit.fr-par.scw.cloud/otlp/v1/metrics"
     error_message = "The probe pushes OTLP to the source's push URL."
   }
-
-  assert {
-    condition     = alltrue([for env, i in output.instances : i.cockpit_metrics_url != ""])
-    error_message = "Each instance exposes its ruler URL (MAIR-622)."
-  }
 }

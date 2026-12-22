@@ -43,7 +43,8 @@ tfvars="$repo/orgs/$org/terraform.tfvars"
 [ -f "$tfvars" ] || { echo "no such org: $org" >&2; exit 2; }
 project_id=$(sed -n 's/^project_id *= *"\(.*\)"/\1/p' "$tfvars")
 if [ $# -eq 0 ]; then
-  mapfile -t envs < <("$repo/scripts/tf.sh" "orgs/$org" output -json instances | jq -r 'keys[]')
+  # One root per environment (MAIR-1410).
+  mapfile -t envs < <(cd "$repo/orgs/$org/envs" && ls -d -- */ | tr -d /)
   envs+=(hub)
 else
   envs=("$@")
@@ -54,7 +55,7 @@ for env in "${envs[@]}"; do
   name="$org-$env-collector"
   secret_id=$(scw secret secret list region="$region" project-id="$project_id" path="/$org/$env" name=cockpit-token -o json | jq -r '.[0].id // empty')
   if [ -z "$secret_id" ]; then
-    echo "$env: vault secret /$org/$env/cockpit-token missing: apply orgs/$org first" >&2
+    echo "$env: vault secret /$org/$env/cockpit-token missing: apply orgs/$org$([ "$env" = hub ] || echo "/envs/$env") first" >&2
     exit 1
   fi
   enabled=$(scw secret version list region="$region" secret-id="$secret_id" -o json | jq '[.[] | select(.status == "enabled")] | length')

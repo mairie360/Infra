@@ -1,19 +1,9 @@
-# Group mairie360: the platform's own dev, staging and prod instances, and the
-# machine holding the group's Argo CD.
-# A client group is a copy of this folder (orgs/<org>) with its own project.
-
-module "instance" {
-  source   = "../../modules/instance"
-  for_each = var.instances
-
-  org_id     = var.org_id
-  env_name   = each.key
-  project_id = var.project_id
-  machine    = each.value.machine
-  ssh_cidrs  = var.ssh_bootstrap_cidrs
-
-  front_origins = each.value.front_origins
-}
+# Group mairie360: what its environments share, i.e. the machine holding the
+# group's Argo CD, the n8n machine, the alert channel, the external probe and the
+# DNS records outside the instances. Each environment is a root of its own,
+# envs/<env>/ (MAIR-1410): this one is applied by hand from main, never by a
+# promotion. A client group is a copy of this folder (orgs/<org>) with its own
+# project.
 
 # MAIR-637: the group's Argo CD machine (mairie360/ansible group <org>_argocd).
 module "argocd" {

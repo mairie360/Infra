@@ -58,7 +58,7 @@ for k in "${wanted[@]}"; do
 
   secret_id=$(scw secret secret list region="$region" project-id="$project_id" path="$path" name="$name" -o json | jq -r '.[0].id // empty')
   if [ -z "$secret_id" ]; then
-    echo "$k: vault secret $secret missing: apply orgs/ first" >&2
+    echo "$k: vault secret $secret missing: apply the root of the environment (orgs/<org>/envs/<env>) first" >&2
     exit 1
   fi
   enabled=$(scw secret version list region="$region" secret-id="$secret_id" -o json | jq '[.[] | select(.status == "enabled")] | length')

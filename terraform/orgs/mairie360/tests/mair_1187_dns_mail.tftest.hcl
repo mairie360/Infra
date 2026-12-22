@@ -34,8 +34,8 @@ run "zone_records_of_the_tfvars" {
   command = apply
 
   assert {
-    condition     = var.dns_zone == "mairie360-eip.fr" && scaleway_domain_record.machine["*.staging"].data == "192.0.2.10" && scaleway_domain_record.machine["argocd-hub"].name == "argocd-hub"
-    error_message = "mairie360-eip.fr is managed here; env apexes, wildcards and the Argo CD hub follow their machine."
+    condition     = var.dns_zone == "mairie360-eip.fr" && keys(scaleway_domain_record.group_machine) == ["argocd-hub"] && scaleway_domain_record.group_machine["argocd-hub"].data == "192.0.2.10"
+    error_message = "mairie360-eip.fr is managed here; the Argo CD hub follows its machine, the names of the environments are in envs/<env>/."
   }
 
   assert {

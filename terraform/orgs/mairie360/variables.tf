@@ -9,19 +9,6 @@ variable "project_id" {
   type        = string
 }
 
-variable "instances" {
-  description = "Instances of the group (key = env_name of the Ansible inventory) and their machine: a tier (small, medium, large, modules/instance) or an explicit type and volume size; front_origins, the fronts allowed to PUT files to its e-learning bucket."
-  type = map(object({
-    machine = object({
-      tier                = optional(string)
-      type                = optional(string)
-      root_volume_size_gb = optional(number)
-      name                = optional(string)
-    })
-    front_origins = optional(list(string), [])
-  }))
-}
-
 variable "dns_zone" {
   description = "Zone of the group's public names in Scaleway Domains (<host>.<env>.<zone>, modules/dns). null = the names are managed elsewhere (mairie360-eip.fr is still served by o2switch)."
   type        = string
@@ -65,7 +52,7 @@ variable "extra_records" {
 }
 
 variable "machine_records" {
-  description = "A records of dns_zone that follow one machine of the group, by record name: an instance env (dev, staging, prod), argocd or n8n. For names outside <host>.<env> (env apex, wildcards, the Argo CD hub), so no address is written here."
+  description = "A records of dns_zone that follow one machine of the group, by record name: argocd or n8n, so no address is written here. The names of an instance are in envs/<env>/."
   type        = map(string)
   default     = {}
 }
@@ -90,7 +77,7 @@ variable "n8n_machine" {
 }
 
 variable "imported_machines" {
-  description = "Machines made before Terraform, by key (an instance env, \"argocd\" or \"n8n\"): ids to import (MAIR-637)."
+  description = "Machines made before Terraform, by key (\"argocd\" or \"n8n\"): ids to import (MAIR-637)."
   type = map(object({
     server_id = string
     ipv4_id   = string
@@ -100,8 +87,8 @@ variable "imported_machines" {
   default = {}
 
   validation {
-    condition     = alltrue([for k in keys(var.imported_machines) : k == "argocd" || k == "n8n" || contains(keys(var.instances), k)])
-    error_message = "imported_machines keys are \"argocd\", \"n8n\" or an env of var.instances."
+    condition     = alltrue([for k in keys(var.imported_machines) : contains(["argocd", "n8n"], k)])
+    error_message = "imported_machines keys are \"argocd\" and \"n8n\": the machine of an environment is imported by envs/<env>/."
   }
 }
 
@@ -122,7 +109,7 @@ variable "import_alert_manager" {
 }
 
 variable "ssh_bootstrap_cidrs" {
-  description = "Ranges allowed on SSH (22) of the Argo CD and instance machines, besides the WireGuard tunnel. Empty: SSH only goes through the tunnel (mairie360/ansible). Set an operator's /32 only while it rebuilds a machine that has no tunnel yet, then empty it again."
+  description = "Ranges allowed on SSH (22) of the Argo CD machine, besides the WireGuard tunnel. Empty: SSH only goes through the tunnel (mairie360/ansible). Set an operator's /32 only while it rebuilds a machine that has no tunnel yet, then empty it again."
   type        = list(string)
   default     = []
 }
