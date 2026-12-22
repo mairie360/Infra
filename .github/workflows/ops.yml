@@ -1,0 +1,203 @@
+# Operations on the machines from the CI instead of an operator's workstation (MAIR-803).
+#
+#   secrets  ansible/playbooks/secrets.yml on <org>-<env>, then a commit of the new
+#            envs/<env>/secrets.yaml on mairie360/App_versions;
+#   verify   ansible/playbooks/verify.yml on the group's Argo CD machine and <org>-<env>;
+#   site     one phase of ansible/playbooks/site.yml (MAIR-1407, MAIR-1408): phase3 on one
+#            instance, phase1, phase1b, phase2, phase5 or phase7 on the whole group.
+#
+# Runs on the group's Argo CD machine (runner of role ops_runner, label mairie360-ops-<org>),
+# from `main` only, and only after a reviewer approved the run in the environment
+# ops-<org>-<env> (ops-<org>-prod for the group: its Argo CD drives prod). The job is root on
+# these machines and never runs this checkout's code: `sudo mairie360-ops` runs `main`, or the
+# infra-v* tag a release promotes, from a root-owned clone. The job `review` shows what the
+# phase changes before the approval. phase6 (this runner) and phase8 (n8n) stay on the
+# workstation (ansible/README.md, "Running from the CI").
+name: Operations
+
+on:
+  workflow_dispatch:
+    inputs:
+      org:
+        description: Group (inventory/ci-<org>.yml)
+        type: choice
+        options: [mairie360]
+        required: true
+      action:
+        description: What to run
+        type: choice
+        options: [secrets, verify, site]
+        required: true
+      env:
+        description: Instance environment, or `group` for a phase of the whole group
+        type: choice
+        options: [dev, staging, prod, group]
+        required: true
+      phase:
+        description: "Phase of site.yml (action site only): phase3 on an instance, the others on the group"
+        type: choice
+        options: ["-", phase3, phase1, phase1b, phase2, phase5, phase7]
+        default: "-"
+      ref:
+        description: main, or an infra-vX.Y.Z tag
+        type: string
+        default: main
+  # release.yml and release-dev.yml, on the tag they promote.
+  workflow_call:
+    inputs:
+      org:
+        type: string
+        default: mairie360
+      action:
+        type: string
+        required: true
+      env:
+        type: string
+        required: true
+      phase:
+        type: string
+        default: "-"
+      ref:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# One operation per instance at a time; never cancel a sealing or a phase half-way. The wrapper
+# also holds a lock on the machine, across environments.
+concurrency:
+  group: ops-${{ inputs.org }}-${{ inputs.env }}
+  cancel-in-progress: false
+
+jobs:
+  review:
+    name: What ${{ inputs.action }} changes
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the inputs, show the diff of the phase
+        env:
+          ACTION: ${{ inputs.action }}
+          ENV_NAME: ${{ inputs.env }}
+          PHASE: ${{ inputs.phase }}
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          case "$ACTION/$ENV_NAME/$PHASE" in
+            secrets/group/* | verify/group/*) echo "::error::$ACTION runs on one instance"; exit 1 ;;
+            secrets/*/- | verify/*/-) ;;
+            site/group/phase1 | site/group/phase1b | site/group/phase2 | site/group/phase5 | site/group/phase7) ;;
+            site/dev/phase3 | site/staging/phase3 | site/prod/phase3) ;;
+            *) echo "::error::$PHASE does not go with $ACTION on $ENV_NAME"; exit 1 ;;
+          esac
+          if [ "$REF" != main ]; then
+            [[ "$REF" =~ ^infra-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::ref must be main or an infra-vX.Y.Z tag"; exit 1; }
+            git merge-base --is-ancestor "refs/tags/$REF" origin/main || { echo "::error::$REF is not on main"; exit 1; }
+          fi
+          echo "**$ACTION** on \`$ENV_NAME\` at \`$REF\`" >> "$GITHUB_STEP_SUMMARY"
+          [ "$ACTION" = site ] || exit 0
+          # What the machines run now: the infra version of the environment, prod's for the group.
+          from_env=$ENV_NAME; [ "$ENV_NAME" != group ] || from_env=prod
+          from=$(curl -sSfL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY_OWNER/App_versions/main/envs/$from_env/versions.yaml" | sed -n 's/^infra: *\(infra-v[0-9.]*\) *$/\1/p')
+          if [ -z "$from" ]; then
+            echo "::warning::no infra version for $from_env in App_versions: no diff to show"
+            exit 0
+          fi
+          ./scripts/phase_diff.py --phase "$PHASE" --from "$from" --to "$REF" >> "$GITHUB_STEP_SUMMARY"
+
+  run:
+    name: ${{ inputs.action }} ${{ inputs.org }}-${{ inputs.env }}
+    needs: review
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ fromJSON(format('["self-hosted","linux","mairie360-ops-{0}"]', inputs.org)) }}
+    # Required reviewers and the `main` branch policy are set on each environment.
+    environment: ops-${{ inputs.org }}-${{ inputs.env == 'group' && 'prod' || inputs.env }}
+    timeout-minutes: 90
+    steps:
+      - name: Run the operation on the Argo CD machine
+        env:
+          ACTION: ${{ inputs.action }}
+          ORG: ${{ inputs.org }}
+          ENV_NAME: ${{ inputs.env }}
+          PHASE: ${{ inputs.phase }}
+          REF: ${{ inputs.ref }}
+          # Key of the ci-ansible application (terraform/iam/), kept by sudo for the wrapper.
+          # Only the action secrets uses it.
+          SCW_ACCESS_KEY: ${{ inputs.action == 'secrets' && secrets.SCW_ACCESS_KEY || '' }}
+          SCW_SECRET_KEY: ${{ inputs.action == 'secrets' && secrets.SCW_SECRET_KEY || '' }}
+          SCW_DEFAULT_PROJECT_ID: ${{ vars.SCW_DEFAULT_PROJECT_ID }}
+          SCW_DEFAULT_ORGANIZATION_ID: ${{ vars.SCW_DEFAULT_ORGANIZATION_ID }}
+        run: |
+          if [ "$ACTION" = site ]; then
+            sudo -n /usr/local/sbin/mairie360-ops site "$ORG" "$ENV_NAME" "$PHASE" "$REF"
+          else
+            sudo -n /usr/local/sbin/mairie360-ops "$ACTION" "$ORG" "$ENV_NAME" "$REF"
+          fi
+
+      # Sealed with the instance's public key: safe to hand over (it is committed in App_versions).
+      - name: Keep the sealed secrets.yaml
+        if: inputs.action == 'secrets'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: secrets-${{ inputs.org }}-${{ inputs.env }}
+          path: /var/lib/gh-ops/out/${{ inputs.org }}-${{ inputs.env }}/secrets.yaml
+          if-no-files-found: error
+          retention-days: 1
+
+  commit-secrets:
+    name: Commit the sealed secrets
+    needs: run
+    if: inputs.action == 'secrets'
+    # GitHub-hosted: the App's key never reaches the Argo CD machine. It is a secret of the
+    # environment `app-versions` (branch main only, no reviewer: the run was just approved).
+    runs-on: ubuntu-latest
+    environment: app-versions
+    timeout-minutes: 10
+    steps:
+      # Actions that receive the App key or its token are pinned to a commit.
+      - name: Token of the versions app on App_versions
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.VERSIONS_APP_ID }}
+          private-key: ${{ secrets.VERSIONS_APP_PK }}
+          owner: ${{ github.repository_owner }}
+          repositories: App_versions
+          permission-contents: write
+
+      - name: Check out this repository (ansible/scripts/ops-secrets-commit.sh)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: infra
+          persist-credentials: false
+
+      - name: Check out App_versions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/App_versions
+          ref: main
+          path: app_versions
+          token: ${{ steps.app_token.outputs.token }}
+          # ops-secrets-commit.sh pushes with it; no other code runs in this job.
+          persist-credentials: true
+
+      - name: Fetch the sealed secrets.yaml
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: secrets-${{ inputs.org }}-${{ inputs.env }}
+          path: sealed
+
+      - name: Commit on App_versions
+        env:
+          ORG: ${{ inputs.org }}
+          ENV_NAME: ${{ inputs.env }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: bash infra/ansible/scripts/ops-secrets-commit.sh app_versions sealed/secrets.yaml

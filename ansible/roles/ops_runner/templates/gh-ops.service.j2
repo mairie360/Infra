@@ -28,8 +28,10 @@ TimeoutStopSec=600
 
 # --- Sandbox -------------------------------------------------------------
 # Lighter than gh-runner.service: the wrapper the job starts through sudo
-# runs Ansible as root inside this unit, and must write /root/.ansible,
-# /opt/Deploiment and /var/lib/mairie360-ops. NoNewPrivileges would forbid
+# runs Ansible as root inside this unit (secrets, verify), and must write
+# /root/.ansible, /opt/Infra and /var/lib/mairie360-ops. The phases of
+# site.yml need more: the wrapper starts them in a transient unit of their
+# own (MAIR-1408) rather than have this sandbox weakened. NoNewPrivileges would forbid
 # sudo itself. What stays is what does not get in the wrapper's way.
 PrivateTmp=true
 ProtectKernelTunables=true

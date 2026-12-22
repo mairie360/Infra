@@ -25,6 +25,29 @@
          | difference(ansible_play_hosts_all) | join(', ') }}.
       Use --limit '{{ org_group }}_argocd:{{ org_group }}_instances'.
 
+- name: Keep the team's peers of the running configuration
+  when:
+    - wireguard_keep_team_peers | bool
+    - inventory_hostname in groups[org_group ~ '_argocd']
+  block:
+    - name: Refuse a list of peers next to wireguard_keep_team_peers
+      ansible.builtin.assert:
+        that: wireguard_admin_peers | length == 0
+        fail_msg: "Both wireguard_admin_peers and wireguard_keep_team_peers are set: one of them would be ignored."
+
+    # Without it the hub has no configuration yet, and every team member would be left out.
+    - name: Read the running configuration of the hub
+      ansible.builtin.slurp:
+        src: /etc/wireguard/wg0.conf
+      register: wireguard_running
+      # It holds the private key.
+      no_log: true
+
+    - name: Keep its team peers
+      ansible.builtin.set_fact:
+        wireguard_admin_peers: "{{ wireguard_running.content | b64decode | wireguard_team_peers }}"
+      no_log: true
+
 # A peer with the address of a machine, or two peers on one address, would
 # take that address's traffic away from its owner.
 - name: Check the team's peers

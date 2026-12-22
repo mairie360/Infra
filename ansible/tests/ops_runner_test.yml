@@ -96,9 +96,9 @@
           - "'OPS_ENVS=\"dev prod\"' in ops_env.splitlines()"
           - "'OPS_ORG=mairie360' in ops_env.splitlines()"
           - "'OPS_BRANCH=main' in ops_env.splitlines()"
-          - "'OPS_ANSIBLE_REPO=https://github.com/mairie360/ansible.git' in ops_env.splitlines()"
+          - "'OPS_INFRA_REPO=https://github.com/mairie360/Infra.git' in ops_env.splitlines()"
           - "'RUNNER_LABELS=self-hosted,linux,mairie360-ops-mairie360' in runner_env.splitlines()"
-          - "'RUNNER_REPO=mairie360/ansible' in runner_env.splitlines()"
+          - "'RUNNER_REPO=mairie360/Infra' in runner_env.splitlines()"
           - "'RUNNER_CONF_DIR=/etc/gh-ops' in runner_env.splitlines()"
         fail_msg: "{{ ops_env }}\n{{ runner_env }}"
 

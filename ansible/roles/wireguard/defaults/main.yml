@@ -19,3 +19,7 @@ wireguard_close_public_ssh: true
 #   wireguard_admin_peers:
 #     - { name: jane, public_key: "<wg pubkey>", wg_ip: "10.10.0.101" }
 wireguard_admin_peers: []
+
+# Set by the CI inventories (MAIR-1408), which do not know the team: keep the team's peers of
+# the hub's current wg0.conf. Adding or removing one is done from a workstation.
+wireguard_keep_team_peers: false

@@ -2,21 +2,24 @@
 """Write the machines of one group into inventory/hosts.yml from Terraform (MAIR-637).
 
 The public addresses of the machines come from the `ansible_hosts` output of
-mairie360/Infra (orgs/<org>/), never from a hand-typed or committed file.
+terraform/orgs/<org> (the group: Argo CD machine) and terraform/orgs/<org>/envs/<env> (one
+instance each, MAIR-1410), never from a hand-typed or committed file.
 Everything else about a host (wg_ip, env_name, instance_domain,
 ingress_controller) is taken from the tracked inventory/ci-<org>.yml, so the
 two inventories cannot drift:
 
-    # in mairie360/Infra
-    scripts/tf.sh orgs/mairie360 output -json ansible_hosts > /tmp/hosts.json
-    # here
-    scripts/inventory-from-terraform.py --org mairie360 /tmp/hosts.json
+    cd terraform
+    for root in orgs/mairie360 orgs/mairie360/envs/{dev,staging,prod}; do
+      scripts/tf.sh "$root" output -json ansible_hosts > "/tmp/hosts-$(basename "$root").json"
+    done
+    cd ../ansible
+    scripts/inventory-from-terraform.py --org mairie360 /tmp/hosts-*.json
 
 Only the two groups of that org (<org>_argocd, <org>_instances) are rewritten;
 other groups, top-level vars and extra per-host keys already in hosts.yml are
 kept (YAML comments are not). The run fails, writing nothing, when Terraform
-and inventory/ci-<org>.yml do not list the same hosts or a host has no public
-address. hosts.yml stays gitignored (MAIR-708).
+and inventory/ci-<org>.yml do not list the same hosts, two roots give the same
+host, or a host has no public address. hosts.yml stays gitignored (MAIR-708).
 """
 
 import argparse
@@ -36,7 +39,7 @@ HEADER = """\
 # Real inventory: GITIGNORED (MAIR-708), it holds the machines' public addresses.
 # The groups of each org listed below are written by
 # scripts/inventory-from-terraform.py (MAIR-637) from the Terraform outputs of
-# mairie360/Infra and inventory/ci-<org>.yml: re-run it instead of editing them.
+# this repository and inventory/ci-<org>.yml: re-run it instead of editing them.
 # Generated groups: {groups}
 # =============================================================================
 """
@@ -53,6 +56,17 @@ def load_terraform(raw):
         data = data["ansible_hosts"]
         data = data.get("value", data)
     return data
+
+
+def merge_terraform(documents):
+    """The hosts of every root; two states holding one machine would be a botched split."""
+    hosts = {}
+    for document in documents:
+        found = load_terraform(document)
+        if twice := set(hosts) & set(found):
+            raise InventoryError(f"in the outputs of two Terraform roots: {sorted(twice)}")
+        hosts.update(found)
+    return hosts
 
 
 def build(org, terraform_hosts, ci_inventory, current, user, key):
@@ -107,7 +121,7 @@ def generated_groups(inventory):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("terraform_output", help="JSON of `terraform output -json ansible_hosts` ('-' = stdin)")
+    parser.add_argument("terraform_output", nargs="+", help="one per root: JSON of `terraform output -json ansible_hosts` ('-' = stdin)")
     parser.add_argument("--org", required=True, help="group id, e.g. mairie360")
     parser.add_argument("--hosts", type=pathlib.Path, default=REPO / "inventory/hosts.yml")
     parser.add_argument("--ci-inventory", type=pathlib.Path, help="default: inventory/ci-<org>.yml")
@@ -116,13 +130,13 @@ def main(argv=None):
                                       "(default ~/.ssh/login_scaleway_<org>)")
     args = parser.parse_args(argv)
 
-    raw = sys.stdin.read() if args.terraform_output == "-" else pathlib.Path(args.terraform_output).read_text()
+    documents = [sys.stdin.read() if path == "-" else pathlib.Path(path).read_text() for path in args.terraform_output]
     ci_path = args.ci_inventory or REPO / f"inventory/ci-{args.org}.yml"
     current = yaml.safe_load(args.hosts.read_text()) if args.hosts.exists() else None
     try:
         inventory = build(
             args.org,
-            load_terraform(raw),
+            merge_terraform(documents),
             yaml.safe_load(ci_path.read_text()),
             current,
             args.user,

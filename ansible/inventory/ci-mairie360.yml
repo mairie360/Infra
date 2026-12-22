@@ -17,6 +17,9 @@ all:
       hosts:
         mairie360-argocd:
           ansible_connection: local
+          # Not used to connect. The roles close public SSH on a machine reached at its wg_ip and
+          # would open it on any other (MAIR-1297): without it phase1 would open port 22 here.
+          ansible_host: "10.10.0.1"
           wg_ip: "10.10.0.1"
 
     mairie360_instances:
@@ -41,5 +44,8 @@ all:
           ingress_controller: traefik
 
   vars:
+    # The team's peers are in the operators' inventories only (MAIR-1408): phase1b keeps those of
+    # the hub's current configuration instead of dropping them all.
+    wireguard_keep_team_peers: true
     ansible_user: ansible-ops
     ansible_ssh_private_key_file: /etc/mairie360-ops/ssh/id_ed25519

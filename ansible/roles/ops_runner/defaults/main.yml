@@ -1,4 +1,4 @@
-# Role ops_runner (MAIR-803): self-hosted runner of the ansible repository's
+# Role ops_runner (MAIR-803): self-hosted runner of mairie360/Infra's
 # "Operations" workflow (.github/workflows/ops.yml), on the group's Argo CD
 # machine. Opt-in per group: ops_runner_enabled in
 # inventory/group_vars/<org>_argocd.yml. README, "Running from the CI".
@@ -6,10 +6,10 @@
 ops_runner_enabled: false
 
 # Repository the runner registers on (repository level, like github_runner).
-ops_runner_repo: mairie360/ansible
-# Code the wrapper runs: always this repository's `main`, fetched again
-# before every operation, never the code of the job.
-ops_runner_ansible_repo_url: "https://github.com/{{ ops_runner_repo }}.git"
+ops_runner_repo: mairie360/Infra
+# Code the wrapper runs: this repository's `main`, or an infra-v* tag of it (MAIR-1371),
+# fetched again before every operation, never the code of the job.
+ops_runner_infra_repo_url: "https://github.com/{{ ops_runner_repo }}.git"
 
 # `runs-on: [self-hosted, linux, mairie360-ops-<org_id>]`: the last label is
 # unique per group, so an operation never lands on another group's machine.
@@ -23,12 +23,12 @@ ops_runner_labels:
 ops_runner_user: gh-ops
 
 # Ansible run by the wrapper, isolated from the system Python: same version
-# as the repository's CI (.github/workflows/checks.yml), collections from
+# as the repository's CI (.github/workflows/ansible-checks.yml), collections from
 # requirements.yml.
 ops_runner_home: /opt/mairie360-ops
 ops_runner_ansible_core_version: "2.20.7"
 
-# Root-owned working copies of the wrapper (ansible and Deploiment clones).
+# Root-owned working copies of the wrapper (Infra clone).
 ops_runner_work_dir: /var/lib/mairie360-ops
 # Sealed secrets.yaml left for the job (readable by the runner user only).
 ops_runner_out_dir: /var/lib/gh-ops/out
@@ -41,7 +41,7 @@ ops_runner_ssh_key: /etc/mairie360-ops/ssh/id_ed25519
 ops_runner_instance_user: ansible-ops
 
 # GitHub App registering the runner: the App of github_runner (installed on
-# mairie360/ansible too, "Administration: Read and write"). Taken from the
+# mairie360/Infra, "Administration: Read and write"). Taken from the
 # same controller variables (GITHUB_RUNNER_APP_ID /
 # GITHUB_RUNNER_APP_PRIVATE_KEY_FILE), else from /etc/gh-runner on this
 # machine, else the copy already in /etc/gh-ops. Never prompted.

@@ -101,6 +101,20 @@ class InventoryFromTerraform(unittest.TestCase):
         self.tf.write_text(json.dumps({"ansible_hosts": {"sensitive": False, "value": TERRAFORM}}))
         self.assertEqual(self.run_script(), 0)
 
+    def test_the_outputs_of_the_group_and_of_each_environment_are_put_together(self):
+        """MAIR-1410: one state for the group, one per environment."""
+        paths = []
+        for name, host in TERRAFORM.items():
+            path = self.dir / f"{name}.json"
+            path.write_text(json.dumps({name: host}))
+            paths.append(str(path))
+        self.assertEqual(inv.main([*paths, "--org", "mairie360", "--hosts", str(self.hosts)]), 0)
+        self.assertEqual(set(self.load()["children"]["mairie360_instances"]["hosts"]), {"mairie360-dev", "mairie360-staging", "mairie360-prod"})
+        self.hosts.unlink()
+        self.assertEqual(inv.main([*paths[:-1], "--org", "mairie360", "--hosts", str(self.hosts)]), 1, "a root left out")
+        self.assertEqual(inv.main([*paths, paths[0], "--org", "mairie360", "--hosts", str(self.hosts)]), 1, "one machine in two states")
+        self.assertFalse(self.hosts.exists())
+
     def test_header_tells_the_file_is_generated(self):
         self.run_script()
         self.assertIn("inventory-from-terraform.py", "\n".join(self.hosts.read_text().splitlines()[:6]))
