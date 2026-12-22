@@ -1,0 +1,211 @@
+---
+# Test of the image-updater templates of role k8s_argocd (MAIR-186, MAIR-444),
+# on localhost, no machine touched:
+#
+#   ansible-playbook tests/image_updater_test.yml
+#
+# Renders image-updaters.yaml.j2 and instances-appset.yaml.j2 for a group with
+# dev, staging and prod, and checks that:
+#   - prod gets no ImageUpdater, so its images are exactly what git pins;
+#   - dev and staging write their tags to git (dev: PR on main, staging: commit
+#     on the staging branch into images.yaml), never into the Applications;
+#   - database and liquibase-migrations are tracked like the other services;
+#   - the ApplicationSet reads images.yaml and no longer ignores the
+#     Applications' Helm parameters (drift is reverted and reported).
+- name: Image updater templates
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    # Passed as template_vars: the templates read them through
+    # `groups[org_group ~ '_instances'] | default([])`, which silently renders
+    # nothing when org_group is not visible to the lookup.
+    group_vars:
+      org_group: test
+      org_id: mairie360
+  tasks:
+    - name: Declare a group with dev, staging and prod instances
+      ansible.builtin.add_host:
+        name: "test-{{ item }}"
+        groups: [test_instances]
+        env_name: "{{ item }}"
+      loop: [dev, staging, prod]
+
+    - name: Load the role defaults and the shared group variables
+      ansible.builtin.include_vars:
+        file: "{{ item }}"
+      loop:
+        - ../roles/k8s_argocd/defaults/main.yml
+        - ../inventory/group_vars/all.yml
+
+    - name: Render the templates
+      ansible.builtin.set_fact:
+        updaters: "{{ lookup('ansible.builtin.template', '../roles/k8s_argocd/templates/image-updaters.yaml.j2', template_vars=group_vars) | ansible.builtin.from_yaml_all | select | list }}"
+        appset: "{{ lookup('ansible.builtin.template', '../roles/k8s_argocd/templates/instances-appset.yaml.j2', template_vars=group_vars) | ansible.builtin.from_yaml }}"
+
+    - name: Only dev and staging are followed, prod is not (MAIR-186)
+      ansible.builtin.assert:
+        that: updaters | map(attribute='metadata.name') | sort == ['dev', 'staging']
+        fail_msg: "ImageUpdaters rendered: {{ updaters | map(attribute='metadata.name') | list }}"
+
+    - name: Every ImageUpdater writes to git, never into the Application (MAIR-444)
+      ansible.builtin.assert:
+        that:
+          - item.spec.writeBackConfig.method == 'git:secret:argocd/deploiment-git-creds'
+          - item.spec.writeBackConfig.gitConfig.repository == deploiment_repo_url
+        fail_msg: "{{ item.metadata.name }}: {{ item.spec.writeBackConfig | to_json }}"
+      loop: "{{ updaters }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+
+    - name: Dev opens pull requests on main against its values.yaml
+      ansible.builtin.assert:
+        that:
+          - cfg.branch == deploiment_repo_branch
+          - cfg.pullRequest.github == {}
+          - cfg.writeBackTarget == 'helmvalues:/clusters/mairie360/instances/dev/values.yaml'
+        fail_msg: "{{ cfg | to_json }}"
+      vars:
+        cfg: "{{ (updaters | selectattr('metadata.name', 'equalto', 'dev') | first).spec.writeBackConfig.gitConfig }}"
+
+    - name: Staging commits on the staging branch into images.yaml, without a PR
+      ansible.builtin.assert:
+        that:
+          - cfg.branch == 'staging'
+          - "'pullRequest' not in cfg"
+          - cfg.writeBackTarget == 'helmvalues:/clusters/mairie360/instances/staging/images.yaml'
+        fail_msg: "{{ cfg | to_json }}"
+      vars:
+        cfg: "{{ (updaters | selectattr('metadata.name', 'equalto', 'staging') | first).spec.writeBackConfig.gitConfig }}"
+
+    - name: Database and liquibase-migrations are tracked like the services
+      ansible.builtin.assert:
+        that:
+          - "'ghcr.io/mairie360/database' in images"
+          - "'ghcr.io/mairie360/liquibase-migrations' in images"
+          - "'database.image.tag' in helm_tags"
+          - "'liquibase.image.tag' in helm_tags"
+        fail_msg: "{{ images | join(', ') }}"
+      vars:
+        refs: "{{ updaters | map(attribute='spec.applicationRefs') | flatten | map(attribute='images') | flatten }}"
+        images: "{{ refs | map(attribute='imageName') | list }}"
+        helm_tags: "{{ refs | map(attribute='manifestTargets.helm.tag') | list }}"
+
+    - name: "MAIR-1240: the merged platform's images are tracked under their instance keys"
+      ansible.builtin.assert:
+        that:
+          - "'ghcr.io/mairie360/auth-api' in images"
+          - "'ghcr.io/mairie360/mairie360-api' in images"
+          - "'ghcr.io/mairie360/bff-mairie360' in images"
+          - "'ghcr.io/mairie360/mairie360-front' in images"
+          - "'APIs.instances.auth-api.image.tag' in helm_tags"
+          - "'APIs.instances.mairie360-api.image.tag' in helm_tags"
+          - "'BFFs.instances.mairie360-bff.image.tag' in helm_tags"
+          - "'Fronts.instances.mairie360-front.image.tag' in helm_tags"
+        fail_msg: "{{ helm_tags | join(', ') }}"
+      vars:
+        refs: "{{ updaters | map(attribute='spec.applicationRefs') | flatten | map(attribute='images') | flatten }}"
+        images: "{{ refs | map(attribute='imageName') | list }}"
+        helm_tags: "{{ refs | map(attribute='manifestTargets.helm.tag') | list }}"
+
+    # The Liquibase Job is deleted after success: without forceUpdate the
+    # updater moves database but leaves its migrations behind.
+    - name: "MAIR-1272: liquibase is updated even when its image is not running"
+      ansible.builtin.assert:
+        that:
+          - refs | selectattr('alias', 'equalto', 'liquibase') | map(attribute='commonUpdateSettings.forceUpdate') | list == [true, true]
+          - refs | rejectattr('alias', 'equalto', 'liquibase') | selectattr('commonUpdateSettings', 'defined') | list | length == 0
+        fail_msg: "{{ refs | to_json }}"
+      vars:
+        refs: "{{ updaters | map(attribute='spec.applicationRefs') | flatten | map(attribute='images') | flatten }}"
+
+    # A per-image commonUpdateSettings replaces the common one: without the
+    # strategy and the tag filter the updater finds no liquibase tag at all.
+    - name: "MAIR-1272: a per-image setting keeps the environment's strategy and tags"
+      ansible.builtin.assert:
+        that:
+          - own.commonUpdateSettings.updateStrategy == item.spec.commonUpdateSettings.updateStrategy
+          - own.commonUpdateSettings.allowTags == item.spec.commonUpdateSettings.allowTags
+        fail_msg: "{{ item.metadata.name }}: {{ own | to_json }}"
+      loop: "{{ updaters }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+      vars:
+        own: "{{ item.spec.applicationRefs[0].images | selectattr('alias', 'equalto', 'liquibase') | first }}"
+
+    - name: "MAIR-1272: compliance-api is followed under its instance key"
+      ansible.builtin.assert:
+        that:
+          - "'ghcr.io/mairie360/compliance-api' in images"
+          - "'APIs.instances.compliance-api.image.tag' in helm_tags"
+        fail_msg: "{{ helm_tags | join(', ') }}"
+      vars:
+        refs: "{{ updaters | map(attribute='spec.applicationRefs') | flatten | map(attribute='images') | flatten }}"
+        images: "{{ refs | map(attribute='imageName') | list }}"
+        helm_tags: "{{ refs | map(attribute='manifestTargets.helm.tag') | list }}"
+
+    - name: The ApplicationSet reads images.yaml after values.yaml, before the secrets
+      ansible.builtin.assert:
+        that: files[1:] == ['values.yaml', 'images.yaml', 'secrets.yaml']
+        fail_msg: "{{ appset.spec.template.spec.source.helm.valueFiles | join(', ') }}"
+      vars:
+        files: "{{ appset.spec.template.spec.source.helm.valueFiles | map('basename') | list }}"
+
+    - name: The ApplicationSet no longer preserves Helm parameters set outside git
+      ansible.builtin.assert:
+        that: "'ignoreApplicationDifferences' not in appset.spec"
+        fail_msg: "{{ appset.spec.ignoreApplicationDifferences | default('') | to_json }}"
+
+    # MAIR-801 (2026-11-20): staging stays on manual sync, so a phase 2 run
+    # never turns its automated sync back on.
+    - name: "MAIR-801: only dev syncs by itself, staging and prod are deliberate syncs"
+      ansible.builtin.assert:
+        that:
+          - deploiment_auto_sync_envs == ['dev']
+          - "'staging' not in automated_envs"
+          - "'prod' not in automated_envs"
+        fail_msg: "deploiment_auto_sync_envs={{ deploiment_auto_sync_envs }}, templatePatch automates {{ automated_envs }}"
+      vars:
+        automated_envs: >-
+          {{ appset.spec.templatePatch
+             | regex_search('basename [(]list([^)]*)[)]', '\1') | first
+             | regex_findall('"([^"]+)"') }}
+
+    # MAIR-801: the ApplicationSet must automate exactly those environments.
+    # The list is rendered into a Go template (templatePatch), so read it back
+    # from there rather than trusting the variable alone.
+    - name: The ApplicationSet automates exactly deploiment_auto_sync_envs (MAIR-801)
+      ansible.builtin.assert:
+        that:
+          - automated_envs == deploiment_auto_sync_envs
+          - "'automated:' in appset.spec.templatePatch"
+          - "'selfHeal: true' in appset.spec.templatePatch"
+        fail_msg: "templatePatch automates {{ automated_envs }}: {{ appset.spec.templatePatch }}"
+      vars:
+        automated_envs: >-
+          {{ appset.spec.templatePatch
+             | regex_search('basename [(]list([^)]*)[)]', '\1') | first
+             | regex_findall('"([^"]+)"') }}
+
+    # MAIR-1272: the semver prerelease tags of mairie360/CICD MAIR-1270, and the
+    # sha tags of the previous major while the service repos move.
+    - name: "MAIR-1272: dev follows X.Y.Z-dev.N, staging X.Y.Z-rc.N, both still the sha tags"
+      ansible.builtin.assert:
+        that:
+          - "'1.4.1-dev.12' is match(dev_re)"
+          - "'dev-0123abc' is match(dev_re)"
+          - "'1.4.1-rc.12' is not match(dev_re)"
+          - "'dev' is not match(dev_re)"
+          - "'1.4.1' is not match(dev_re)"
+          - "'1.4.1-rc.12' is match(staging_re)"
+          - "'staging-0123abc' is match(staging_re)"
+          - "'1.4.1-dev.12' is not match(staging_re)"
+          - "'staging' is not match(staging_re)"
+          - (updaters | selectattr('metadata.name', 'equalto', 'dev') | first).spec.commonUpdateSettings.allowTags
+            == image_updater_policies.dev.allow_tags
+          - (updaters | selectattr('metadata.name', 'equalto', 'staging') | first).spec.commonUpdateSettings.allowTags
+            == image_updater_policies.staging.allow_tags
+        fail_msg: "dev: {{ dev_re }}, staging: {{ staging_re }}"
+      vars:
+        dev_re: "{{ image_updater_policies.dev.allow_tags | regex_replace('^regexp:', '') }}"
+        staging_re: "{{ image_updater_policies.staging.allow_tags | regex_replace('^regexp:', '') }}"

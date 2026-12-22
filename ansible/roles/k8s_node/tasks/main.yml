@@ -1,0 +1,563 @@
+---
+# =============================================================================
+# PHASE 1 — Prérequis Kubernetes
+#
+# Identique sur TOUTES les machines (Argo CD comme instances) : c'est le socle.
+# Ce qui tourne dessus ensuite est décidé par k8s_argocd / k8s_instance_link.
+# =============================================================================
+
+- name: Installer les dépendances système
+  ansible.builtin.apt:
+    name: [curl, jq, chrony, unattended-upgrades, python3-yaml]
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+# Kernel pin (tasks/kernel.yml): the machines boot node_kernel_version.
+- name: Pin the kernel
+  ansible.builtin.include_tasks: kernel.yml
+  when: node_kernel_version | length > 0
+
+- name: Remove the GRUB kernel pin when node_kernel_version is empty
+  ansible.builtin.file:
+    path: /etc/default/grub.d/99-kernel-pin.cfg
+    state: absent
+  when: node_kernel_version | length == 0
+  notify: Regenerate the GRUB configuration
+
+# The packages of the tasks below. A check run only simulates this install, so
+# the tasks that need these packages are skipped when it reports a change (and
+# only then: a missing curl does not hide a firewall or jail drift).
+# auditd: audit trail of the machine (MAIR-293, checked by playbooks/verify.yml).
+- name: Install the firewall, intrusion-ban and audit packages
+  ansible.builtin.apt:
+    name: [ufw, fail2ban, auditd]
+    state: present
+  register: k8s_node_packages
+
+- name: Enable auditd
+  ansible.builtin.systemd:
+    name: auditd
+    enabled: true
+    state: started
+  when: not (ansible_check_mode and k8s_node_packages is changed)
+
+# --- Technical logs (MAIR-293, MAIR-294) --------------------------------------
+# journald keeps the machine's logs (k3s included) until its size limit only:
+# bound them in time too, to the period decided in Devops/Deploiment
+# compliance/<org>/retention.yaml (technical_logs, 1 year at most, the mairie
+# may shorten it). playbooks/verify.yml compares both.
+
+- name: Create the journald drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    mode: "0755"
+
+- name: Bound the retention of the machine's logs
+  ansible.builtin.copy:
+    dest: /etc/systemd/journald.conf.d/50-retention.conf
+    mode: "0644"
+    content: |
+      # Managed by Ansible (role k8s_node, MAIR-293): technical logs retention.
+      [Journal]
+      MaxRetentionSec={{ technical_logs_retention }}
+  register: journald_retention
+
+- name: Apply the journald retention
+  ansible.builtin.systemd:
+    name: systemd-journald
+    state: restarted
+  when: journald_retention.changed
+
+# --- Swap --------------------------------------------------------------------
+# A small swap file is a safety net, not extra capacity: when memory runs out
+# (for instance every pod restarting at once after a reboot) the kernel pages
+# idle memory out instead of evicting the page cache until the machine stops
+# answering (SSH banner timeouts, API server TLS handshake timeouts).
+# k3s already starts the kubelet with --fail-swap-on=false. Pods only use the
+# swap through the kubelet drop-in written with the k3s configuration below.
+# node_swap_size_mb: 0 removes the swap instead.
+
+- name: Create the swap file
+  ansible.builtin.command: "fallocate -l {{ node_swap_size_mb }}M {{ node_swap_file }}"
+  args:
+    creates: "{{ node_swap_file }}"
+  when: node_swap_size_mb | int > 0
+
+- name: Restrict the swap file permissions
+  ansible.builtin.file:
+    path: "{{ node_swap_file }}"
+    owner: root
+    group: root
+    mode: "0600"
+  when: node_swap_size_mb | int > 0
+
+- name: Format the swap file
+  community.general.filesystem:
+    fstype: swap
+    dev: "{{ node_swap_file }}"
+  when: node_swap_size_mb | int > 0
+
+- name: List the active swap areas
+  ansible.builtin.command: swapon --noheadings --show=NAME
+  register: node_swap_active
+  changed_when: false
+
+- name: Enable the swap file
+  ansible.builtin.command: "swapon {{ node_swap_file }}"
+  when:
+    - node_swap_size_mb | int > 0
+    - node_swap_file not in node_swap_active.stdout_lines
+
+- name: Mount the swap file at boot
+  ansible.posix.mount:
+    path: none
+    src: "{{ node_swap_file }}"
+    fstype: swap
+    opts: sw
+    state: present
+  when: node_swap_size_mb | int > 0
+
+- name: Prefer keeping memory over swapping (idle pages only)
+  ansible.posix.sysctl:
+    name: vm.swappiness
+    value: "10"
+    sysctl_file: /etc/sysctl.d/99-swap.conf
+    reload: true
+  when: node_swap_size_mb | int > 0
+
+- name: Disable the swap
+  ansible.builtin.command: swapoff -a
+  when:
+    - node_swap_size_mb | int == 0
+    - ansible_swaptotal_mb | default(0) | int > 0
+
+- name: Remove the swap from /etc/fstab
+  ansible.posix.mount:
+    path: none
+    fstype: swap
+    state: absent
+  when: node_swap_size_mb | int == 0
+
+# --- Pare-feu ----------------------------------------------------------------
+# Règle d'architecture : seuls les fronts sont exposés. Sur une instance,
+# 80/443 uniquement. 22 et 6443 sont réservés au tunnel WireGuard.
+
+- name: Politique UFW par défaut — entrant refusé
+  community.general.ufw:
+    direction: incoming
+    policy: deny
+  when: not (ansible_check_mode and k8s_node_packages is changed)
+
+- name: Politique UFW par défaut — sortant autorisé
+  community.general.ufw:
+    direction: outgoing
+    policy: allow
+  when: not (ansible_check_mode and k8s_node_packages is changed)
+
+- name: Ouvrir les ports publics propres au rôle de la machine
+  community.general.ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: tcp
+  loop: "{{ node_public_ports }}"
+  when: not (ansible_check_mode and k8s_node_packages is changed)
+
+- name: Autoriser SSH depuis le tunnel WireGuard
+  community.general.ufw:
+    rule: allow
+    port: "22"
+    proto: tcp
+    interface: wg0
+    direction: in
+  when: not (ansible_check_mode and k8s_node_packages is changed)
+
+# The Argo CD of the group drives each instance through its API server, over
+# the tunnel only (role k8s_instance_link registers https://<wg_ip>:6443).
+# Restricted to the Argo CD machine's tunnel IP: 6443 is cluster-admin access.
+- name: Allow the group's Argo CD to reach the API server through the tunnel
+  community.general.ufw:
+    rule: allow
+    port: "6443"
+    proto: tcp
+    interface: wg0
+    direction: in
+    from_ip: "{{ hostvars[groups[org_group ~ '_argocd'][0]].wg_ip }}"
+    comment: "k8s API from the group Argo CD"
+  when:
+    - inventory_hostname in groups[org_group ~ '_instances'] | default([])
+    - not (ansible_check_mode and k8s_node_packages is changed)
+
+# Bootstrap only: while this run still reaches the machine over its public
+# address, closing 22 would lock it out. The `wireguard` role removes the rule
+# once a run comes through the tunnel (ansible_host = wg_ip), and from then on
+# it is never added back.
+- name: Allow public SSH while the machine is reached over its public address
+  community.general.ufw:
+    rule: allow
+    port: "22"
+    proto: tcp
+    comment: "SSH public - retire par le role wireguard"
+  when:
+    - ansible_host != wg_ip | default('')
+    - not (ansible_check_mode and k8s_node_packages is changed)
+
+- name: Autoriser le réseau interne des pods et services k3s
+  community.general.ufw:
+    rule: allow
+    src: "{{ item }}"
+  loop:
+    - "{{ k3s_cluster_cidr }}"
+    - "{{ k3s_service_cidr }}"
+  when: not (ansible_check_mode and k8s_node_packages is changed)
+
+- name: Activer UFW
+  community.general.ufw:
+    state: enabled
+  when: not (ansible_check_mode and k8s_node_packages is changed)
+
+# Keys only, never root: the first value sshd reads wins, so this file comes
+# before the image's own (50-cloud-init.conf sets PasswordAuthentication yes on
+# some images). Ansible logs in as ansible_user with a key, never as root.
+- name: Harden sshd
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/00-mairie360.conf
+    mode: "0644"
+    content: |
+      # Generated by Ansible (role k8s_node).
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+      PermitEmptyPasswords no
+  # ssh.service checks the configuration (sshd -t) before reloading: a bad
+  # file fails the handler and the running sshd keeps the old one.
+  notify: Reload sshd
+  when: not (ansible_check_mode and k8s_node_packages is changed)
+
+# Apply it now: a later task failing (the k3s download, say) would skip the pending
+# handler, and on the retry the unchanged file notifies nothing, leaving passwords
+# and root login enabled in the running sshd.
+- name: Apply the sshd restrictions now
+  ansible.builtin.meta: flush_handlers
+
+- name: Configurer fail2ban pour SSH
+  ansible.builtin.copy:
+    dest: /etc/fail2ban/jail.local
+    mode: "0644"
+    content: |
+      [sshd]
+      enabled  = true
+      maxretry = 3
+      bantime  = 3600
+  when: not (ansible_check_mode and k8s_node_packages is changed)
+
+- name: Activer fail2ban
+  ansible.builtin.service:
+    name: fail2ban
+    state: started
+    enabled: true
+  when: not (ansible_check_mode and k8s_node_packages is changed)
+
+# --- k3s ---------------------------------------------------------------------
+
+- name: Créer le répertoire de configuration k3s
+  ansible.builtin.file:
+    path: /etc/rancher/k3s
+    state: directory
+    mode: "0755"
+
+- name: Create the kubelet configuration drop-in directory
+  ansible.builtin.file:
+    path: /etc/rancher/k3s/kubelet.conf.d
+    state: directory
+    mode: "0755"
+
+# LimitedSwap lets each Burstable container use swap in proportion to its
+# memory request (cgroup v2). The default, NoSwap, would keep every pod out of
+# the swap file and leave it to the system daemons only. Without swap on the
+# node (node_swap_size_mb: 0) the drop-in is removed and the kubelet keeps its
+# defaults.
+- name: Write the kubelet swap drop-in
+  ansible.builtin.copy:
+    dest: /etc/rancher/k3s/kubelet.conf.d/10-swap.conf
+    mode: "0644"
+    content: |
+      apiVersion: kubelet.config.k8s.io/v1beta1
+      kind: KubeletConfiguration
+      featureGates:
+        NodeSwap: true
+      memorySwap:
+        swapBehavior: LimitedSwap
+  when: node_swap_size_mb | int > 0
+  notify: Redémarrer k3s
+
+- name: Remove the kubelet swap drop-in
+  ansible.builtin.file:
+    path: /etc/rancher/k3s/kubelet.conf.d/10-swap.conf
+    state: absent
+  when: node_swap_size_mb | int == 0
+  notify: Redémarrer k3s
+
+# Graceful node shutdown: when the machine powers off or reboots, the kubelet
+# (through a systemd inhibitor lock) stops the pods first, as a drain would.
+# Without it Postgres is killed without a checkpoint and replays its WAL at
+# the next boot. Critical pods (system-node-critical / system-cluster-critical)
+# get the last node_shutdown_grace_critical_seconds, the others the rest.
+- name: Write the kubelet graceful shutdown drop-in
+  ansible.builtin.copy:
+    dest: /etc/rancher/k3s/kubelet.conf.d/20-shutdown.conf
+    mode: "0644"
+    content: |
+      # Managed by Ansible (role k8s_node): stop the pods before the machine shuts down.
+      apiVersion: kubelet.config.k8s.io/v1beta1
+      kind: KubeletConfiguration
+      shutdownGracePeriod: {{ node_shutdown_grace_seconds }}s
+      shutdownGracePeriodCriticalPods: {{ node_shutdown_grace_critical_seconds }}s
+  notify: Redémarrer k3s
+
+# logind caps how long an inhibitor may delay the shutdown. The kubelet
+# raises it in /etc/systemd/logind.conf.d/99-kubelet.conf, but the drop-in of
+# unattended-upgrades (installed above) sorts after it and sets 30 s, which
+# would cut the kubelet's grace in half. A file of the same name in /etc
+# replaces the packaged one (Kubernetes docs, "Graceful node shutdown").
+- name: Create the logind drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/logind.conf.d
+    state: directory
+    mode: "0755"
+
+- name: Let logind wait for the kubelet's whole shutdown grace
+  ansible.builtin.copy:
+    dest: /etc/systemd/logind.conf.d/unattended-upgrades-logind-maxdelay.conf
+    mode: "0644"
+    content: |
+      # Managed by Ansible (role k8s_node): replaces the unattended-upgrades
+      # drop-in (30 s) so the kubelet's graceful shutdown gets its full time.
+      [Login]
+      InhibitDelayMaxSec={{ node_shutdown_grace_seconds }}
+  notify: Reload logind
+
+# --- Secrets encryption at rest --------------------------------------------
+# k3s encrypts Secrets in its datastore (aescbc) with `secrets-encryption`. A
+# cluster installed with it is encrypted from the start; one installed before
+# needs the k3s sequence for an existing single server, with a binary that
+# knows it (so after the upgrade to the pin below): `secrets-encrypt enable`
+# while it still runs, the flag + a restart, then `rotate-keys` + a restart,
+# which re-encrypts every existing Secret. Until `enable` ran, an existing
+# unencrypted cluster is never started with the flag.
+
+- name: Look for the k3s encryption configuration
+  ansible.builtin.stat:
+    path: /var/lib/rancher/k3s/server/cred/encryption-config.json
+  register: k3s_encryption_config
+
+- name: Check whether k3s already runs
+  ansible.builtin.systemd:
+    name: k3s
+  register: k3s_active
+  failed_when: false
+
+# A running cluster that was never encrypted: its flag waits for `enable`.
+- name: Decide whether this run encrypts an existing cluster
+  ansible.builtin.set_fact:
+    k3s_encrypt_existing: >-
+      {{ not k3s_encryption_config.stat.exists
+         and (k3s_active.status | default({})).ActiveState | default('') == 'active' }}
+    k3s_encryption_flag: >-
+      {{ k3s_encryption_config.stat.exists
+         or (k3s_active.status | default({})).ActiveState | default('') != 'active' }}
+
+- name: Write the k3s configuration
+  ansible.builtin.include_tasks: k3s_config.yml
+
+# Installed and upgraded with the install.sh of the pinned tag (it verifies
+# the binary's sha256 against the release). Idempotent: the installer only
+# runs when the installed version differs from k3s_version.
+- name: Read the installed k3s version
+  ansible.builtin.command: /usr/local/bin/k3s --version
+  register: k3s_installed
+  changed_when: false
+  failed_when: false
+  # Read-only: a check run must see the real version, or it reports a download
+  # and an install on a machine that already runs the pin.
+  check_mode: false
+
+# "vX.Y.Z+k3sN" -> "X.Y.Z.N": comparable with the `version` test.
+- name: Compare the installed k3s version with the pin
+  ansible.builtin.set_fact:
+    k3s_installed_version: "{{ k3s_installed.stdout | default('') | regex_search('v[0-9]+[.][0-9]+[.][0-9]+[+]k3s[0-9]+') or '' }}"
+    k3s_target_key: "{{ k3s_version | regex_replace('^v', '') | regex_replace('[+]k3s', '.') }}"
+
+- name: Refuse a k3s downgrade or a skipped Kubernetes minor
+  ansible.builtin.assert:
+    that:
+      - k3s_installed_key is version(k3s_target_key, '<=')
+      - k3s_target_key.split('.')[0] == k3s_installed_key.split('.')[0]
+      - (k3s_target_key.split('.')[1] | int) - (k3s_installed_key.split('.')[1] | int) <= 1
+    fail_msg: >-
+      {{ inventory_hostname }} runs k3s {{ k3s_installed_version }}, the pin is
+      {{ k3s_version }}. Downgrades are refused, and Kubernetes upgrades one
+      minor at a time: from v1.{{ k3s_installed_key.split('.')[1] }}, first run
+      site.yml with -e k3s_version=<latest patch of
+      v1.{{ (k3s_installed_key.split('.')[1] | int) + 1 }}>, then the next minor
+      (README, "Upgrading k3s").
+  vars:
+    k3s_installed_key: "{{ k3s_installed_version | regex_replace('^v', '') | regex_replace('[+]k3s', '.') }}"
+  when: k3s_installed_version | length > 0
+
+- name: Download the k3s installer of the pinned release
+  ansible.builtin.get_url:
+    url: "https://raw.githubusercontent.com/k3s-io/k3s/{{ k3s_version | urlencode }}/install.sh"
+    dest: "/usr/local/src/k3s-install-{{ k3s_version }}.sh"
+    mode: "0755"
+  when: k3s_installed_version != k3s_version
+
+# One machine at a time: every machine is its own single-node cluster, so an
+# upgrade restarts all of its pods. Upgrading sequentially keeps the other
+# instances up (still, start with dev: --limit on its group).
+- name: Install or upgrade k3s to the pinned release
+  ansible.builtin.command: "/usr/local/src/k3s-install-{{ k3s_version }}.sh"
+  environment:
+    INSTALL_K3S_VERSION: "{{ k3s_version }}"
+  when: k3s_installed_version != k3s_version
+  throttle: 1
+  changed_when: true
+
+- name: Appliquer immédiatement un éventuel changement de configuration k3s
+  ansible.builtin.meta: flush_handlers
+
+- name: Attendre que l'API server réponde
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 6443
+    delay: 5
+    timeout: 180
+
+# The binary is the pin now; the existing cluster still runs without the flag.
+- name: Enable secrets encryption on a cluster installed without it
+  ansible.builtin.command: /usr/local/bin/k3s secrets-encrypt enable
+  when: k3s_encrypt_existing | bool
+  changed_when: true
+
+- name: Turn the encryption flag on in the k3s configuration
+  ansible.builtin.set_fact:
+    k3s_encryption_flag: true
+  when: k3s_encrypt_existing | bool
+
+- name: Write the k3s configuration with the encryption flag
+  ansible.builtin.include_tasks: k3s_config.yml
+  when: k3s_encrypt_existing | bool
+
+- name: Apply the encryption flag
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for the API server after the encryption flag
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 6443
+    delay: 5
+    timeout: 180
+  when: k3s_encrypt_existing | bool
+
+# A run that stopped after the flag reached the disk but before the restart leaves a
+# running k3s without encryption state: the file is unchanged on the retry and
+# nothing would restart it. `status` fails then, so restart on that signal only.
+- name: Probe the secrets encryption status
+  ansible.builtin.command: /usr/local/bin/k3s secrets-encrypt status
+  register: k3s_encryption_probe
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Restart k3s when it does not run the encryption configuration on disk
+  ansible.builtin.systemd:
+    name: k3s
+    state: restarted
+  when:
+    - k3s_encryption_flag | bool
+    - "'Encryption Status' not in k3s_encryption_probe.stdout | default('')"
+  register: k3s_encryption_reconciled
+
+- name: Wait for the API server after the reconciling restart
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 6443
+    delay: 5
+    timeout: 180
+  when: k3s_encryption_reconciled is changed
+
+- name: Read the secrets encryption status
+  ansible.builtin.command: /usr/local/bin/k3s secrets-encrypt status
+  register: k3s_encryption_status
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+# Stage "start" with encryption still disabled: the cluster was just switched by
+# the "enable" above; rotating the keys re-encrypts the Secrets already stored.
+- name: Encrypt the Secrets stored before secrets encryption
+  ansible.builtin.command: /usr/local/bin/k3s secrets-encrypt rotate-keys
+  when:
+    - "'Encryption Status: Disabled' in k3s_encryption_status.stdout | default('')"
+    - "'Current Rotation Stage: start' in k3s_encryption_status.stdout | default('')"
+  register: k3s_encryption_rotated
+  changed_when: true
+
+- name: Restart k3s after the key rotation
+  ansible.builtin.systemd:
+    name: k3s
+    state: restarted
+  when: k3s_encryption_rotated is changed
+
+- name: Wait for the API server after the key rotation
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 6443
+    delay: 5
+    timeout: 180
+  when: k3s_encryption_rotated is changed
+
+- name: Read the secrets encryption status again
+  ansible.builtin.command: /usr/local/bin/k3s secrets-encrypt status
+  register: k3s_encryption_final
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Secrets are encrypted at rest
+  ansible.builtin.assert:
+    that: "'Encryption Status: Enabled' in k3s_encryption_final.stdout | default('')"
+    fail_msg: >-
+      k3s secrets encryption is not enabled on {{ inventory_hostname }}:
+      {{ k3s_encryption_final.stdout | default(k3s_encryption_final.stderr | default('')) }}.
+      See README "Secrets encryption".
+  when: not ansible_check_mode
+
+- name: Créer ~/.kube pour root
+  ansible.builtin.file:
+    path: /root/.kube
+    state: directory
+    mode: "0700"
+
+- name: Lier le kubeconfig pour root
+  ansible.builtin.file:
+    src: /etc/rancher/k3s/k3s.yaml
+    dest: /root/.kube/config
+    state: link
+    force: true
+
+# --- CNI: Cilium + Hubble ------------------------------------------------------
+# Needs the API server (above) and the kubeconfig. Ends with the node Ready.
+
+- name: Install the CNI (Cilium) and Hubble
+  ansible.builtin.include_tasks: cilium.yml
+
+# --- Kernel reboot -------------------------------------------------------------
+# Last: the graceful shutdown above is active when the machine reboots.
+- name: Apply the logind and kubelet changes before any reboot
+  ansible.builtin.meta: flush_handlers
+
+- name: Reboot on the pinned kernel if asked
+  ansible.builtin.include_tasks: kernel_reboot.yml
+  when: node_kernel_version | length > 0

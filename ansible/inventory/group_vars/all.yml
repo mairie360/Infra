@@ -1,0 +1,167 @@
+# Variables communes à toutes les machines, tous groupes confondus.
+
+deploiment_repo_url: "https://github.com/mairie360/Deploiment.git"
+# Branche suivie. Reprise à la fois par platform-app.yaml et par
+# l'ApplicationSet des instances : les deux ne peuvent pas diverger, ce qui
+# évite le « je pousse mais rien ne change ».
+deploiment_repo_branch: "main"
+
+# Git revision of Deploiment that each environment's Application follows
+# (chart + values.yaml + secrets.yaml, one single source). `dev` follows
+# deploiment_repo_branch, so pointing it at a feature branch still tests a
+# change on dev only. `staging` and `prod` follow their own branches, which
+# only move through the "Promote" workflow of Deploiment (main -> staging ->
+# prod, fast-forward only). An environment missing from this map falls back
+# to deploiment_repo_branch. Re-run the k8s_argocd role after changing it.
+#
+# MAIR-346: this map is also written on each instance's Argo CD cluster
+# Secret as the annotation `mairie360.fr/revision` (role k8s_instance_link,
+# `site.yml --tags labels`), for the environments of
+# deploiment_revision_annotated_envs below. Deploiment's bootstrap/ AppSets
+# (cert-manager, ingress controller, sealed-secrets, cluster-addons) read it
+# through their clusters generator, so a bootstrap version bump reaches
+# staging and prod only once promoted, like the instance chart. Re-run
+# `site.yml --tags labels` too after changing it.
+deploiment_env_revisions:
+  dev: "{{ deploiment_repo_branch }}"
+  staging: "staging"
+  prod: "prod"
+
+# Environments whose cluster Secret carries the mairie360.fr/revision
+# annotation (MAIR-346); the others have none, and Deploiment's bootstrap
+# AppSets fall back to `main` for them. Rollout constraint: an annotated
+# cluster reads Deploiment's bootstrap/addons/ at its branch, and that
+# directory only exists on a branch once the MAIR-346 Deploiment change has
+# been promoted to it. So `prod` (every group's prod, clients included, since
+# this list is global) is added only after Deploiment has been promoted to
+# prod — README, "Rollout of MAIR-346". Removing an env from the list removes
+# its annotation on the next `--tags labels` run.
+deploiment_revision_annotated_envs:
+  - dev
+  - staging
+# Value of that annotation for the host's env_name ('' = no annotation),
+# read by role k8s_instance_link and playbooks/verify.yml; pinned by
+# tests/github_runner_test.yml.
+deploiment_bootstrap_revision: >-
+  {{ (deploiment_env_revisions[env_name] | default(deploiment_repo_branch))
+     if env_name in deploiment_revision_annotated_envs else '' }}
+
+# Environments whose Application syncs automatically (prune + selfHeal). The
+# others are synced by hand from Argo CD, which keeps a first deployment or a
+# promotion to prod a deliberate act (a Promote to staging already is one).
+# Applies to every group: a client group whose only environment is `prod` is
+# synced by hand too. Re-run the k8s_argocd role after changing it.
+# Staging is not in it (decision of 2026-11-20, MAIR-801): its Promotes and
+# argocd-image-updater's commits on the staging branch land when someone syncs
+# them from Argo CD.
+deploiment_auto_sync_envs:
+  - dev
+
+# Pinned versions. Bumps go through a PR, never through a playbook run that
+# would pick "the latest".
+#
+# k3s: exact release (INSTALL_K3S_VERSION), installed with the install.sh of
+# that same tag. Re-running site.yml after a bump upgrades the machines, one
+# at a time (role k8s_node). Kubernetes minors cannot be skipped: go through
+# every minor in between (README, "Upgrading k3s").
+# v1.35: supported upstream until 2027-02-28, in the tested matrix of Cilium
+# 1.20 and Argo CD 3.4.
+k3s_version: "v1.35.8+k3s1"
+# Kernel every machine boots (role k8s_node, tasks/kernel.yml), its packages
+# held. 7.0.0-44-generic breaks Postgres 18 (recovery that never ends, hung
+# connections, crashed children; seen on dev on 2026-12-05) while
+# 7.0.0-38-generic runs it fine. Move it only to a kernel checked on dev first
+# (reboot dev on it, then playbooks/verify.yml and Deploiment's verify.sh).
+# "" leaves the kernel alone. playbooks/verify.yml reports a machine running
+# another kernel (gap kernel-version).
+node_kernel_version: "7.0.0-38-generic"
+# Argo CD 3.4 (supported line, tested on Kubernetes 1.32-1.35). 3.5 is left
+# for a later bump: it moves to Helm 4.
+argocd_version: "v3.4.9"
+
+# Ingress controller of an instance machine (MAIR-260): "nginx" (ingress-nginx,
+# retired upstream in March 2026) or "traefik". Written by k8s_instance_link
+# as the Argo CD cluster label `mairie360.fr/ingress`; the Deploiment AppSets
+# install Traefik where it is "traefik" and ingress-nginx everywhere else, so
+# only one controller owns ports 80/443. Override it per host in
+# inventory/hosts.yml (dev first), together with `global.ingressController`
+# in Deploiment's clusters/<org>/instances/<env>/values.yaml, then apply it
+# with `--tags labels` (README, "Switching an instance to Traefik").
+ingress_controller: "nginx"
+
+# Réseau interne k3s : sans ces autorisations UFW, le pare-feu casse le trafic
+# entre pods (CoreDNS en CrashLoop, services injoignables).
+k3s_cluster_cidr: "10.42.0.0/16"
+k3s_service_cidr: "10.43.0.0/16"
+
+wg_subnet: "10.10.0.0/16"
+wg_port: 51820
+
+# org_id garde les tirets : il doit correspondre au dossier
+# clusters/<org_id>/ du dépôt Deploiment (ex. "client-example").
+# Les noms de GROUPES Ansible, eux, n'acceptent que des underscores.
+# org_group fait le pont — c'est lui qu'il faut utiliser dans groups[...].
+org_group: "{{ org_id | replace('-', '_') }}"
+
+# CNI. Cilium replaces flannel on every machine (role k8s_node,
+# tasks/cilium.yml); Hubble is its observability layer. Both CLIs are
+# installed on the machine. Same rule as above: bumps go through a PR.
+cilium_version: "1.20.2"
+cilium_cli_version: "v0.20.0"
+hubble_cli_version: "v1.19.4"
+
+# GitHub Actions runner (role github_runner, MAIR-346). The tarball is
+# checked against this sha256 (the "BEGIN SHA linux-x64" line of the release
+# notes of actions/runner). GitHub stops sending jobs to a runner more than
+# 30 days behind the latest release: bump both values at least monthly.
+github_runner_version: "2.337.0"
+github_runner_sha256: "70920811a4f8ad4328818682bca5c6469c1c942fab52448868071d0063816613"
+
+# kubeseal client, installed on each Argo CD machine (role
+# k8s_instance_secrets). Matches the appVersion of the sealed-secrets chart
+# pinned in Deploiment/bootstrap/appsets/sealed-secrets-appset.yaml (2.17.3).
+kubeseal_version: "0.30.0"
+
+# GHCR pull credentials: argocd/ghcr-secret (read by argocd-image-updater,
+# role k8s_argocd) and the ghcr-secret sealed into every instance (role
+# k8s_instance_secrets). Taken from GHCR_USER / GHCR_TOKEN, else kept from the
+# argocd/ghcr-secret already on the Argo CD machine, else prompted.
+ghcr_user: "{{ lookup('ansible.builtin.env', 'GHCR_USER') }}"
+ghcr_token: "{{ lookup('ansible.builtin.env', 'GHCR_TOKEN') }}"
+
+# Deploiment write credentials: argocd/deploiment-git-creds, used by
+# argocd-image-updater to commit the image tags of dev and staging (MAIR-444,
+# role k8s_argocd, image_updater_policies). A fine-grained token on
+# mairie360/Deploiment with contents and pull requests read/write. Same
+# resolution as GHCR: variables, else the secret already on the Argo CD
+# machine, else prompted.
+deploiment_git_user: "{{ lookup('ansible.builtin.env', 'DEPLOIMENT_GIT_USER') }}"
+deploiment_git_token: "{{ lookup('ansible.builtin.env', 'DEPLOIMENT_GIT_TOKEN') }}"
+
+# Ask interactively for every secret that is neither provided nor already on
+# the cluster. Set to false in CI (-e secrets_prompt=false): missing secrets
+# are then only reported.
+secrets_prompt: true
+
+# Self-hosted GitHub Actions runner of the group's Argo CD machine (role
+# github_runner, MAIR-346). It lets Deploiment's "Promote" workflow run
+# scripts/verify.sh against staging before moving `prod`: GitHub-hosted
+# runners have no route to the instance API servers. Opt-in per group
+# (enabled in group_vars/mairie360_argocd.yml only: a client group has no
+# staging to verify and does not promote).
+github_runner_enabled: false
+# Environments the runner may verify. For each one, a least-privilege
+# ServiceAccount is created on that instance and its kubeconfig written to
+# /home/gh-runner/.kube/instance-<env>.yaml. The runner's network is limited
+# to these instances' WireGuard IPs (no route to the other instances).
+github_runner_verify_envs:
+  - staging
+
+# GDPR checks of playbooks/verify.yml (MAIR-293): gaps accepted for now, each
+# with its reason (id: reason). An empty map makes every gap fail the play.
+# Ids: auditd, sshd-password, sshd-root, public-ssh, k3s-secrets-encryption,
+# automatic-updates, disk-encryption, technical-logs, access-decision,
+# ssh-keys, wireguard-peers, argocd-accounts, argocd-default-role,
+# argocd-initial-secret. Machines hosted at the mairie set
+# `hosted_at_mairie: true` in the inventory (their disk must be encrypted).
+gdpr_allowed_gaps: {}

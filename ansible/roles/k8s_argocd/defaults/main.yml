@@ -1,0 +1,69 @@
+# Images followed by argocd-image-updater in every instance of the group.
+# `path` is the Helm values path of the instance in charts/mairie360-stack
+# (APIs|BFFs|Fronts.instances.<key>, or the database / liquibase subchart,
+# tracked like the others since MAIR-444). Keep in sync with the instance keys of
+# Deploiment/clusters/*/instances/*/values.yaml.
+# The alias follows the instance key, the image follows the registry.
+image_updater_services:
+  - { alias: login-front,     image: ghcr.io/mairie360/login-front,         path: Fronts.instances.login-front }
+  # The merged platform: every environment is cut over (MAIR-1423), the
+  # former per-domain services are retired (Deploiment docs/en/merged-platform.md).
+  - { alias: auth-api,        image: ghcr.io/mairie360/auth-api,            path: APIs.instances.auth-api }
+  - { alias: mairie360-api,   image: ghcr.io/mairie360/mairie360-api,       path: APIs.instances.mairie360-api }
+  # Only deployed where global.compliance is enabled: elsewhere the image is
+  # not in the Application and the updater skips it.
+  - { alias: compliance-api,  image: ghcr.io/mairie360/compliance-api,      path: APIs.instances.compliance-api }
+  - { alias: mairie360-bff,   image: ghcr.io/mairie360/bff-mairie360,       path: BFFs.instances.mairie360-bff }
+  - { alias: mairie360-front, image: ghcr.io/mairie360/mairie360-front,     path: Fronts.instances.mairie360-front }
+
+  # The Postgres server image (a new tag restarts the StatefulSet) and the
+  # migrations, applied by the Liquibase Sync hook on the next sync.
+  # The hook Job is deleted once it succeeds, so its image drops out of the
+  # Application and the updater would skip it: force_update keeps it moving
+  # with the database.
+  - { alias: database,        image: ghcr.io/mairie360/database,            path: database }
+  - { alias: liquibase,       image: ghcr.io/mairie360/liquibase-migrations, path: liquibase, force_update: true }
+
+# Environments followed by argocd-image-updater, by environment name. An
+# environment NOT listed gets no ImageUpdater: its images are exactly the tags
+# pinned in Deploiment, nothing else. That is the case of prod and of every
+# client instance (MAIR-186): their versions only change through a reviewed
+# Deploiment commit promoted main -> staging -> prod, so a Promote rollback
+# also rolls the images back.
+#
+# Every listed environment writes its tags to git (MAIR-444), into
+# clusters/<org>/instances/<env>/<target> of Deploiment. Needs
+# argocd/deploiment-git-creds (DEPLOIMENT_GIT_USER / DEPLOIMENT_GIT_TOKEN,
+# contents + pull requests write).
+#   pull_request: true   a PR on deploiment_repo_branch (main), squash-merged
+#                        by Deploiment's image-updater-automerge workflow once
+#                        CI passes (dev follows main).
+#   pull_request: false  a direct commit on `branch`: staging's tags go onto
+#                        the `staging` branch, into images.yaml, a file main
+#                        never edits, so Promote can still merge main into
+#                        staging (Deploiment docs/adr/0002-environment-promotion.md).
+#
+# allow_tags (MAIR-1272): mairie360/CICD MAIR-1270 tags the services X.Y.Z-dev.N
+# on dev and X.Y.Z-rc.N on staging; the dev-<sha> / staging-<sha> tags of the
+# previous CICD major stay allowed until every service repo has moved to it
+# (newest-build picks the newest image whatever its format).
+image_updater_policies:
+  dev:
+    strategy: newest-build
+    allow_tags: 'regexp:^([0-9]+\.[0-9]+\.[0-9]+-dev\.[0-9]+|dev-[0-9a-f]{7,40})$'
+    pull_request: true
+    target: values.yaml
+  staging:
+    strategy: newest-build
+    allow_tags: 'regexp:^([0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+|staging-[0-9a-f]{7,40})$'
+    pull_request: false
+    branch: staging
+    target: images.yaml
+
+# Image tags that a former `argocd` write-back left in the Helm parameters of
+# an instance Application override its values.yaml, outside git. The role
+# lists them and stops before the ApplicationSet stops preserving them. Pin
+# the listed tags in Deploiment first (prod: clusters/_base/prod.yaml; dev and
+# staging: the git write-back commits the newest tags on its next pass), then
+# re-run once with -e image_updater_clear_parameters=true to remove them.
+image_updater_clear_parameters: false

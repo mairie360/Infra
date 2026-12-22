@@ -1,0 +1,221 @@
+---
+# =============================================================================
+# PHASE 3 — Liaison
+#
+# Enregistre l'instance auprès de l'Argo CD de SON groupe, une fois l'infra
+# Kubernetes en place des deux côtés.
+#
+# Deux points qui ne sont pas des détails :
+#
+# 1. Le cluster est enregistré sous le nom `env_name` (dev / staging / prod).
+#    C'est exactement ce que l'ApplicationSet attend dans destination.name.
+#    Un autre nom (l'inventory_hostname, par exemple) produit une Application
+#    bloquée en « cluster does not exist », sans autre symptôme.
+#
+# 2. L'adresse enregistrée est l'IP WireGuard, jamais l'IP publique. Le port
+#    6443 donne un accès administrateur au cluster : il n'a rien à faire sur
+#    Internet.
+# =============================================================================
+
+- name: Déterminer la machine Argo CD du groupe
+  ansible.builtin.set_fact:
+    argocd_host: "{{ groups[org_group ~ '_argocd'][0] }}"
+  tags: [labels]
+
+# MAIR-260: a typo here would silently leave the machine on ingress-nginx
+# (the AppSet treats anything but "traefik" as nginx).
+- name: Check ingress_controller
+  ansible.builtin.assert:
+    that:
+      - ingress_controller in ['nginx', 'traefik']
+    fail_msg: >-
+      ingress_controller must be "nginx" or "traefik" for
+      {{ inventory_hostname }}, got "{{ ingress_controller }}".
+  tags: [labels]
+
+- name: Vérifier que le groupe a bien une machine Argo CD
+  ansible.builtin.assert:
+    that:
+      - groups[org_group ~ '_argocd'] | default([]) | length == 1
+    fail_msg: >-
+      Le groupe '{{ org_id }}' doit déclarer exactement une machine dans
+      '{{ org_id }}_argocd'. Trouvé :
+      {{ groups[org_group ~ '_argocd'] | default([]) | length }}.
+
+- name: Check that env_name is set
+  ansible.builtin.assert:
+    that:
+      - env_name is defined
+      - env_name | length > 0
+    fail_msg: >-
+      `env_name` must be set for {{ inventory_hostname }} and match a folder
+      clusters/{{ org_id }}/instances/<env_name>/ of the Deploiment repo.
+
+# The instances ApplicationSet only creates an Application for folders that
+# exist on the tracked branch: without one, the instance is registered but
+# nothing is ever deployed on it, with no error anywhere.
+- name: Check that the instance values exist on the tracked Deploiment branch
+  ansible.builtin.stat:
+    path: "/opt/Deploiment/clusters/{{ org_id }}/instances/{{ env_name }}/values.yaml"
+  delegate_to: "{{ argocd_host }}"
+  register: instance_values
+
+- name: Fail when the instance has no values.yaml
+  ansible.builtin.assert:
+    that: instance_values.stat.exists
+    fail_msg: >-
+      clusters/{{ org_id }}/instances/{{ env_name }}/values.yaml is missing on
+      branch {{ deploiment_repo_branch }} of {{ deploiment_repo_url }}. Create
+      and push it, then re-run site.yml (phase 2 refreshes the checkout).
+
+# --- Récupération du kubeconfig de l'instance ---------------------------------
+
+- name: Lire le kubeconfig de l'instance
+  ansible.builtin.slurp:
+    src: /etc/rancher/k3s/k3s.yaml
+  register: instance_kubeconfig
+  # The k3s kubeconfig holds the cluster-admin client key.
+  no_log: true
+
+- name: Préparer un kubeconfig pointant sur l'IP WireGuard
+  ansible.builtin.set_fact:
+    # k3s écrit 127.0.0.1 : inutilisable depuis la machine Argo CD. On réécrit
+    # vers l'IP du tunnel, et on nomme le contexte comme l'environnement.
+    instance_kubeconfig_rewritten: >-
+      {{ instance_kubeconfig.content | b64decode
+         | replace('127.0.0.1', wg_ip)
+         | replace('name: default', 'name: ' ~ env_name)
+         | replace('cluster: default', 'cluster: ' ~ env_name)
+         | replace('user: default', 'user: ' ~ env_name)
+         | replace('current-context: default', 'current-context: ' ~ env_name) }}
+  no_log: true
+
+- name: Déposer le kubeconfig sur la machine Argo CD
+  ansible.builtin.copy:
+    content: "{{ instance_kubeconfig_rewritten }}"
+    dest: "/root/.kube/instance-{{ env_name }}.yaml"
+    owner: root
+    group: root
+    mode: "0600"
+  delegate_to: "{{ argocd_host }}"
+  diff: false
+  no_log: true
+
+# --- Enregistrement -----------------------------------------------------------
+
+- name: Vérifier la connectivité Argo CD -> instance par le tunnel
+  ansible.builtin.command: "kubectl --kubeconfig /root/.kube/instance-{{ env_name }}.yaml get --raw /readyz"
+  delegate_to: "{{ argocd_host }}"
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+  register: instance_readyz
+  changed_when: false
+  retries: 10
+  delay: 6
+  until: instance_readyz.rc == 0
+
+# Each name is decoded on its own: piping all of them to a single `base64 -d`
+# breaks as soon as one of them carries padding.
+- name: Check whether the cluster is already registered
+  ansible.builtin.shell: |
+    set -o pipefail
+    kubectl -n argocd get secrets -l argocd.argoproj.io/secret-type=cluster -o json \
+      | jq -r '.items[].data.name | @base64d' | grep -Fx '{{ env_name }}' || true
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ argocd_host }}"
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+  register: cluster_already
+  changed_when: false
+
+# In --core mode the CLI looks for argocd-cm in the namespace of the current
+# kubeconfig context, and k3s.yaml points at `default`: give it a copy whose
+# context targets `argocd` (--port-forward-namespace has no effect here).
+- name: Prepare a kubeconfig for the argocd CLI (context namespace = argocd)
+  ansible.builtin.shell: |
+    set -o pipefail
+    cp /etc/rancher/k3s/k3s.yaml /root/.kube/argocd-cli.yaml
+    chmod 600 /root/.kube/argocd-cli.yaml
+    kubectl --kubeconfig /root/.kube/argocd-cli.yaml config set-context --current --namespace=argocd
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ argocd_host }}"
+  changed_when: false
+
+- name: Enregistrer le cluster auprès de l'Argo CD du groupe
+  ansible.builtin.command: >
+    argocd cluster add {{ env_name }}
+    --kubeconfig /root/.kube/instance-{{ env_name }}.yaml
+    --name {{ env_name }}
+    --core --upsert --yes
+  delegate_to: "{{ argocd_host }}"
+  environment:
+    KUBECONFIG: /root/.kube/argocd-cli.yaml
+  when: cluster_already.stdout | trim != env_name
+  changed_when: true
+
+# These labels are what tell an instance apart from the Argo CD machine. The
+# platform AppSets (sealed-secrets, cert-manager, cluster-issuer, ingress)
+# select on mairie360.fr/role: without it they deploy nothing on this
+# instance. mairie360.fr/ingress (MAIR-260) picks the ingress controller:
+# Deploiment's traefik-appset.yaml takes "traefik", ingress-nginx-appset.yaml
+# everything else. Flipping it makes Argo CD delete one controller and
+# install the other (both AppSets carry the resources finalizer).
+#
+# The mairie360.fr/revision annotation (MAIR-346) is the Deploiment revision
+# this environment follows (deploiment_env_revisions, else
+# deploiment_repo_branch), written only for the environments of
+# deploiment_revision_annotated_envs and removed from the others (the
+# bootstrap AppSets then fall back to `main`). It is an annotation, not a
+# label, because a branch name may hold characters a label value refuses
+# (`/`). Deploiment's bootstrap AppSets read it from their clusters
+# generator (`.metadata.annotations`), so the bootstrap layer of staging and
+# prod only moves when those branches are promoted, like the instance chart.
+# Tagged `labels`: `site.yml --tags labels` re-applies them alone.
+- name: Label and annotate the cluster as an instance of the group
+  ansible.builtin.shell: |
+    set -o pipefail
+    SECRET=$(kubectl -n argocd get secrets -l argocd.argoproj.io/secret-type=cluster \
+      -o json | jq -r '.items[] | select((.data.name|@base64d)=="{{ env_name }}") | .metadata.name')
+    [ -n "$SECRET" ] || { echo "cluster secret not found"; exit 1; }
+    kubectl -n argocd label secret "$SECRET" \
+      mairie360.fr/role=instance \
+      mairie360.fr/org={{ org_id }} \
+      mairie360.fr/env={{ env_name }} \
+      mairie360.fr/ingress={{ ingress_controller }} --overwrite
+    # `kubectl annotate` reports "annotated" even when nothing changes:
+    # compare first so that the task stays idempotent. REVISION is empty
+    # for an environment that must not carry the annotation: then the KEY is
+    # removed whenever present, even with an empty value (which jsonpath
+    # cannot tell from an absent key).
+    ANNOTATIONS=$(kubectl -n argocd get secret "$SECRET" -o json | jq -c '.metadata.annotations // {}')
+    if [ -n "$REVISION" ]; then
+      if [ "$(printf '%s' "$ANNOTATIONS" | jq -r '.["mairie360.fr/revision"] // empty')" != "$REVISION" ]; then
+        kubectl -n argocd annotate secret "$SECRET" "mairie360.fr/revision=$REVISION" --overwrite
+      fi
+    elif printf '%s' "$ANNOTATIONS" | jq -e 'has("mairie360.fr/revision")' >/dev/null; then
+      kubectl -n argocd annotate secret "$SECRET" mairie360.fr/revision-
+    fi
+  args:
+    executable: /bin/bash
+  delegate_to: "{{ argocd_host }}"
+  environment:
+    KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    REVISION: "{{ deploiment_bootstrap_revision }}"
+  register: label_result
+  # "secret/<name> not labeled" when the labels were already there.
+  changed_when: label_result.stdout is search('(?m)^secret/\\S+ (labeled|annotated)$')
+  tags: [labels]
+
+- name: Récapitulatif
+  ansible.builtin.debug:
+    msg:
+      - "{{ inventory_hostname }} est reliée à l'Argo CD de {{ org_id }}."
+      - "Nom du cluster dans Argo CD : {{ env_name }} (via {{ wg_ip }}:6443)"
+      - "Values attendues : clusters/{{ org_id }}/instances/{{ env_name }}/values.yaml"
+      - >-
+        Deploiment revision: {{ deploiment_env_revisions[env_name] | default(deploiment_repo_branch) }}
+        (bootstrap/: {{ 'annotation mairie360.fr/revision' if env_name in deploiment_revision_annotated_envs
+        else 'not annotated, main' }})
+      - "Secrets: phase 4 (role k8s_instance_secrets) seals them next."
