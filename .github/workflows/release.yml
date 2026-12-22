@@ -1,0 +1,490 @@
+# Release of an environment (MAIR-1371): staging gets what dev runs, prod what staging runs.
+#
+# What an environment runs is envs/<env>/versions.yaml of mairie360/App_versions: the infra-v*
+# tag of this repository (Terraform root, ansible roles, chart and values) and the version of
+# each service. A release copies that file from the previous environment, at a precise commit of
+# App_versions given by hand, never from a branch: what was reviewed is what runs.
+#
+#   plan            scripts/release_plan.py: the tag is on main and not older than the
+#                   environment's, every service was promoted by its own repository (same digest);
+#   checks          manifests of the tag with these versions, sealed secrets, for prod also
+#                   verify.sh and the test results of staging, the RGAA rate, the REC board;
+#   approve         environment promote-<target>, the human decision;
+#   infra           only when the tag changes: terraform apply of the environment's root, ansible
+#                   secrets, phase3 when its roles changed, verify, all at the tag;
+#   write           `infra:` then the services in App_versions; Argo CD reads them there.
+#
+# Not run by a release, listed in its summary when they changed: the Terraform root of the group
+# and the phases of the whole group.
+# Rollback: `git revert` in App_versions for the services. Infrastructure is only fixed forward:
+# an older tag is refused, and so is a Terraform plan that deletes anything.
+# This file and the scripts it runs come from main, the released code from the tag.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Environment to release to
+        type: choice
+        options: [staging, prod]
+        required: true
+      versions_sha:
+        description: Commit of App_versions whose envs/<previous environment>/versions.yaml is released (40 characters)
+        type: string
+        required: true
+      rgaa_min_rate:
+        description: Minimum global RGAA rate of a prod release (%); below 50 needs rgaa_exception
+        type: string
+        default: "50"
+      rgaa_exception:
+        description: Why this prod release accepts a global RGAA rate below 50 % (ticket of the fixes)
+        type: string
+        required: false
+      recette_exception:
+        description: Why this prod release delivers tickets not validated on the REC board (who decided, ticket)
+        type: string
+        required: false
+
+# One release per environment at a time (hotfix.yml shares prod's), never cancelled half way. The
+# workflows called below hold groups of other names: sharing one would deadlock.
+concurrency:
+  group: release-${{ inputs.target }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan and check the release
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      changed: ${{ steps.plan.outputs.changed }}
+      infra: ${{ steps.plan.outputs.infra }}
+      infra_changed: ${{ steps.plan.outputs.infra_changed }}
+      phases: ${{ steps.plan.outputs.phases }}
+      staging_domain: ${{ steps.domain.outputs.domain }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/App_versions
+          ref: main
+          fetch-depth: 0
+          path: app_versions
+          persist-credentials: false
+      - run: python3 -m pip install --user pyyaml==6.0.3
+      # skopeo is preinstalled on ubuntu-latest.
+      - name: Log in to GHCR
+        run: echo "${{ github.token }}" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Plan
+        id: plan
+        env:
+          TARGET: ${{ inputs.target }}
+          VERSIONS_SHA: ${{ inputs.versions_sha }}
+        run: |
+          ./scripts/release_plan.py promote --target "$TARGET" --versions-sha "$VERSIONS_SHA" \
+            --versions-repo app_versions --out release-plan | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-plan
+          path: release-plan
+          retention-days: 90
+      # Domain verify-staging checks (TLS, redirect, closed ports), at the released version.
+      - name: Domain of staging
+        id: domain
+        env:
+          INFRA: ${{ steps.plan.outputs.infra }}
+        run: |
+          domain=$(git show "refs/tags/$INFRA:deploiment/clusters/mairie360/instances/staging/values.yaml" | yq -r '.global.domain // ""')
+          [ -n "$domain" ] || { echo "::error::no global.domain in the values of staging at $INFRA"; exit 1; }
+          echo "domain=$domain" >> "$GITHUB_OUTPUT"
+
+  tree:
+    name: Rebuild the released tree
+    needs: plan
+    if: needs.plan.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -m pip install --user pyyaml==6.0.3
+      - id: tree
+        uses: ./.github/actions/release-tree
+        with:
+          env: ${{ inputs.target }}
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+        with:
+          version: v4.3.3
+      # MAIR-414. Blocking when the infrastructure does not move: nothing will seal a missing key.
+      # Otherwise a warning here, and the job `write` blocks after the ansible secrets.
+      - name: Every Secret the pods reference is sealed
+        working-directory: release-tree
+        env:
+          TARGET: ${{ inputs.target }}
+          INFRA_CHANGED: ${{ needs.plan.outputs.infra_changed }}
+        run: |
+          helm dependency build ./charts/mairie360-stack
+          args=(); [ "$INFRA_CHANGED" != true ] || args=(--warn)
+          ./scripts/check-instance-secrets.sh "${args[@]}" clusters/*/instances/"$TARGET"
+      - run: tar -czf tree.tar.gz -C release-tree clusters
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-tree
+          path: tree.tar.gz
+          retention-days: 7
+
+  validate:
+    name: Validate the manifests
+    needs: [plan, tree]
+    uses: ./.github/workflows/deploiment-checks.yml
+    with:
+      ref: refs/tags/${{ needs.plan.outputs.infra }}
+      tree: release-tree
+
+  # Acceptance test of the staging instance before prod moves (MAIR-346), on the self-hosted
+  # runner of the group's Argo CD machine, the only place that reaches the staging API server
+  # (WireGuard). The runner is ephemeral, runs as the unprivileged user gh-runner, and its
+  # kubeconfig is limited to what verify.sh needs: no Secret read, no exec.
+  # This repository is public: this job only exists in a workflow started by hand, which needs
+  # write access, and it checks out a tag of main. Fork pull requests never reach this runner as
+  # long as "Require approval for all external contributors" stays on and no pull_request
+  # workflow names its label.
+  verify-staging:
+    name: Verify the staging instance
+    needs: [plan, validate]
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.target == 'prod'
+      && needs.plan.outputs.changed == 'true' && needs.validate.result == 'success'
+    runs-on: [self-hosted, linux, mairie360-argocd-mairie360]
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      # Written by ansible (MAIR-346) for staging only.
+      KUBECONFIG: /home/gh-runner/.kube/instance-staging.yaml
+    steps:
+      - name: Checkout the released version
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ needs.plan.outputs.infra }}
+          persist-credentials: false
+      - name: Run deploiment/scripts/verify.sh against staging
+        working-directory: deploiment
+        env:
+          DOMAIN: ${{ needs.plan.outputs.staging_domain }}
+          INFRA: ${{ needs.plan.outputs.infra }}
+        run: |
+          set -euo pipefail
+          # The kubeconfig holds a single context (ansible names it after the environment).
+          CONTEXT=$(kubectl config current-context)
+          ./scripts/verify.sh "$CONTEXT" staging "$DOMAIN"
+          echo "scripts/verify.sh passed on staging (\`$DOMAIN\`, \`$INFRA\`)." >> "$GITHUB_STEP_SUMMARY"
+
+  # MAIR-1492: the tests each service runs against staging and the user journeys, on exactly the
+  # versions this release takes to prod.
+  staging-tests:
+    name: Tests of staging on these versions
+    needs: plan
+    if: inputs.target == 'prod' && needs.plan.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/App_versions
+          ref: main
+          fetch-depth: 0
+          path: app_versions
+          persist-credentials: false
+      - run: python3 -m pip install --user pyyaml==6.0.3
+      - name: Every service and the journeys passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSIONS_SHA: ${{ inputs.versions_sha }}
+          # `true` once the staging tests run (deploiment/docs/en/staging-tests.md); until then
+          # their absence is only a warning.
+          REQUIRED: ${{ vars.STAGING_TESTS_REQUIRED || 'false' }}
+        run: ./scripts/staging_results.py --versions-repo app_versions --versions-sha "$VERSIONS_SHA" --required "$REQUIRED"
+
+  # Official RGAA rate of the fronts prod would run (a criterion invalid on one front is invalid
+  # for the platform), from the rgaa-report.json each front's prod release carries. A front
+  # released without a report is listed and left out of the rate.
+  rgaa-global:
+    name: Platform RGAA rate
+    needs: plan
+    if: inputs.target == 'prod' && needs.plan.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -m pip install --user pyyaml==6.0.3
+      - id: tree
+        uses: ./.github/actions/release-tree
+        with:
+          env: prod
+      - name: Global RGAA rate of the prod fronts
+        working-directory: release-tree
+        env:
+          # The fronts' repositories are public: the run's token reads their releases.
+          GH_TOKEN: ${{ github.token }}
+          MIN_RATE: ${{ inputs.rgaa_min_rate }}
+          EXCEPTION: ${{ inputs.rgaa_exception }}
+        run: |
+          # The platform minimum is 50 %: a lower one is an exception of one release, given with its reason.
+          if ! [[ "$MIN_RATE" =~ ^[0-9]+(\.[0-9]+)?$ ]] || awk -v m="$MIN_RATE" 'BEGIN { exit !(m > 100) }'; then
+            echo "::error title=RGAA global::rgaa_min_rate must be a number between 0 and 100"
+            exit 1
+          fi
+          if awk -v m="$MIN_RATE" 'BEGIN { exit !(m < 50) }'; then
+            if [ -z "${EXCEPTION// }" ]; then
+              echo "::error title=RGAA global::a minimum below 50 % needs rgaa_exception (why, and the ticket of the fixes)"
+              exit 1
+            fi
+            echo "::warning title=RGAA global::minimum lowered to $MIN_RATE % for this promotion: $EXCEPTION"
+            printf '> **Exception** : minimum abaissé à %s %% pour cette promotion. Raison : %s\n\n' "$MIN_RATE" "$EXCEPTION" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          ./scripts/rgaa-global.py gate --values clusters/_base/prod.yaml --min "$MIN_RATE" --summary "$GITHUB_STEP_SUMMARY"
+
+  # Acceptance of what prod would run (epic MAIR-1457): the MAIR tickets of the commits behind
+  # every image tag that moves, with their REC status read through n8n (read-only).
+  # deploiment/scripts/recette.py, deploiment/docs/en/feature-flags.md.
+  recette:
+    name: Acceptance of the delivered tickets
+    needs: plan
+    if: inputs.target == 'prod' && needs.plan.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -m pip install --user pyyaml==6.0.3
+      - id: tree
+        uses: ./.github/actions/release-tree
+        with:
+          env: prod
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+        with:
+          version: v4.3.3
+      - name: Delivered tickets and prod flags against the REC board
+        working-directory: release-tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N8N_WEBHOOK_SECRET: ${{ secrets.N8N_WEBHOOK_SECRET }}
+          CURRENT: ${{ steps.tree.outputs.current }}
+          PROMOTED: ${{ steps.tree.outputs.promoted }}
+          EXCEPTION: ${{ inputs.recette_exception }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ./scripts/recette.py gate --current "$CURRENT" --promoted "$PROMOTED" \
+            --exception "$EXCEPTION" --run-url "$RUN_URL" --summary "$GITHUB_STEP_SUMMARY"
+
+  approve:
+    name: Approve the release
+    needs: [plan, tree, validate, verify-staging, staging-tests, rgaa-global, recette]
+    # A gate of prod only counts as skipped for staging.
+    if: >-
+      !cancelled() && needs.plan.outputs.changed == 'true'
+      && needs.tree.result == 'success' && needs.validate.result == 'success'
+      && (inputs.target == 'staging'
+          || (needs.verify-staging.result == 'success' && needs.staging-tests.result == 'success'
+              && needs.rgaa-global.result == 'success' && needs.recette.result == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Required reviewers are set on promote-staging and promote-prod: the human decision.
+    environment: promote-${{ inputs.target }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -m pip install --user pyyaml==6.0.3
+      - id: tree
+        if: inputs.target == 'prod'
+        uses: ./.github/actions/release-tree
+        with:
+          env: prod
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+        with:
+          version: v4.3.3
+      # MAIR-1459: an approval can wait for hours while a ticket is moved back or relinked. The
+      # same gate runs again now, so prod only moves on what Jira says at this time.
+      - name: Delivered tickets against the REC board, again after the approval
+        if: inputs.target == 'prod'
+        working-directory: release-tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N8N_WEBHOOK_SECRET: ${{ secrets.N8N_WEBHOOK_SECRET }}
+          CURRENT: ${{ steps.tree.outputs.current }}
+          PROMOTED: ${{ steps.tree.outputs.promoted }}
+          EXCEPTION: ${{ inputs.recette_exception }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ./scripts/recette.py gate --current "$CURRENT" --promoted "$PROMOTED" \
+            --exception "$EXCEPTION" --run-url "$RUN_URL" --summary "$GITHUB_STEP_SUMMARY"
+
+  # --- Infrastructure, only when the tag moves --------------------------------------------------
+
+  terraform:
+    name: Terraform
+    needs: [plan, approve]
+    if: ${{ !cancelled() && needs.approve.result == 'success' && needs.plan.outputs.infra_changed == 'true' }}
+    uses: ./.github/workflows/terraform-apply.yml
+    with:
+      root: orgs/mairie360/envs/${{ inputs.target }}
+      ref: ${{ needs.plan.outputs.infra }}
+
+  secrets:
+    name: Ansible secrets
+    needs: [plan, terraform]
+    if: ${{ !cancelled() && needs.terraform.result == 'success' }}
+    uses: ./.github/workflows/ops.yml
+    with:
+      action: secrets
+      env: ${{ inputs.target }}
+      ref: ${{ needs.plan.outputs.infra }}
+
+  site:
+    name: Ansible phase3
+    needs: [plan, secrets]
+    if: ${{ !cancelled() && needs.secrets.result == 'success' && contains(fromJSON(needs.plan.outputs.phases), 'phase3') }}
+    uses: ./.github/workflows/ops.yml
+    with:
+      action: site
+      env: ${{ inputs.target }}
+      phase: phase3
+      ref: ${{ needs.plan.outputs.infra }}
+
+  verify:
+    name: Ansible verify
+    needs: [plan, secrets, site]
+    if: ${{ !cancelled() && needs.secrets.result == 'success' && (needs.site.result == 'success' || needs.site.result == 'skipped') }}
+    uses: ./.github/workflows/ops.yml
+    with:
+      action: verify
+      env: ${{ inputs.target }}
+      ref: ${{ needs.plan.outputs.infra }}
+
+  # --- Versions -----------------------------------------------------------------------------------
+
+  write:
+    name: Write App_versions
+    needs: [plan, approve, verify]
+    if: >-
+      !cancelled() && needs.approve.result == 'success'
+      && (needs.verify.result == 'success' || needs.plan.outputs.infra_changed == 'false')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Holds the key of the app that writes App_versions: branch main only, no reviewer (the
+    # approval came first).
+    environment: app-versions
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -m pip install --user pyyaml==6.0.3
+      - id: tree
+        uses: ./.github/actions/release-tree
+        with:
+          env: ${{ inputs.target }}
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+        with:
+          version: v4.3.3
+      # Again, and blocking: the ansible secrets of this release may just have sealed new keys
+      # (MAIR-414: staging and prod once moved with a Secret their pods needed not sealed).
+      - name: Every Secret the pods reference is sealed
+        working-directory: release-tree
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          helm dependency build ./charts/mairie360-stack
+          ./scripts/check-instance-secrets.sh clusters/*/instances/"$TARGET"
+      - name: Token of the versions app on App_versions
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.VERSIONS_APP_ID }}
+          private-key: ${{ secrets.VERSIONS_APP_PK }}
+          owner: ${{ github.repository_owner }}
+          repositories: App_versions
+          permission-contents: write
+      - name: Check App_versions out to write it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/App_versions
+          ref: main
+          path: app_versions_write
+          token: ${{ steps.app_token.outputs.token }}
+          # versions-commit.sh pushes with it; it is the last step of the job.
+          persist-credentials: true
+      - name: Commit
+        id: commit
+        env:
+          TARGET: ${{ inputs.target }}
+          REASON: Release of envs/${{ inputs.target == 'prod' && 'staging' || 'dev' }} at ${{ inputs.versions_sha }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: ./scripts/versions-commit.sh app_versions_write "$TARGET" release-plan/before.yaml release-plan/after.yaml "$REASON" | tee -a "$GITHUB_OUTPUT"
+
+  # Moves the REC tickets of what the environment now runs (A tester -> Staging -> En prod).
+  # Never blocks: the release is done.
+  jira:
+    name: Sync the Jira acceptance tickets
+    needs: write
+    if: ${{ !cancelled() && needs.write.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -m pip install --user pyyaml==6.0.3
+      - id: tree
+        uses: ./.github/actions/release-tree
+        with:
+          env: ${{ inputs.target }}
+      - name: Move the tickets of what the environment now runs
+        working-directory: release-tree
+        env:
+          # The service repositories are public: the run's token reads their compares.
+          GH_TOKEN: ${{ github.token }}
+          N8N_WEBHOOK_SECRET: ${{ secrets.N8N_WEBHOOK_SECRET }}
+          TARGET: ${{ inputs.target }}
+          CURRENT: ${{ steps.tree.outputs.current }}
+          PROMOTED: ${{ steps.tree.outputs.promoted }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          ./scripts/jira-recette-sync.py --env "$TARGET" --before "$CURRENT" --after "$PROMOTED" \
+            --run-url "$RUN_URL" --summary "$GITHUB_STEP_SUMMARY"
