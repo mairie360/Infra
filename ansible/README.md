@@ -251,34 +251,61 @@ manifest is at hand, delete it, then apply the manifest again. Re-run
 
 ## Running from the CI (MAIR-803)
 
-`secrets.yml` and `verify.yml` also run from the **Operations** workflow
-(`.github/workflows/ops.yml`), so that sealing an instance or checking it does
-not depend on one operator's workstation and is logged in GitHub. `site.yml`
-(machines, k3s, WireGuard, Argo CD) stays on the workstation. Actions →
-Operations → *Run workflow* on `main`, with the group, `secrets` or `verify`
-and the environment; a reviewer then approves the run in the environment
-`ops-<org>-<env>`.
+`secrets.yml`, `verify.yml` and the phases of `site.yml` run from the **Operations** workflow
+(`.github/workflows/ops.yml`), so that they do not depend on one operator's workstation and are
+logged in GitHub. Actions → Operations → *Run workflow* on `main`: the group, the action, the
+environment (or `group`), the phase, and `main` or an `infra-vX.Y.Z` tag. The first job shows the
+diff of the roles between what the machines run and what the phase applies; a reviewer then
+approves the run in the environment `ops-<org>-<env>` (`ops-<org>-prod` for the group).
+
+| Action | On | Runs |
+|---|---|---|
+| `secrets` | one instance | `secrets.yml -e secrets_prompt=false`, reading every value from the vault with the key of the `ci-ansible` Scaleway application (`terraform/iam/`). A GitHub-hosted job then commits `envs/<env>/secrets.yaml` on App_versions (nothing when unchanged) |
+| `verify` | one instance | `verify.yml --limit <org>_argocd:<org>-<env>` |
+| `site` | one instance | `phase3` (link to Argo CD, labels) |
+| `site` | the group | `phase1` (base, firewall, k3s), `phase1b` (WireGuard), `phase2` (Argo CD), `phase5` (promotion runner), `phase7` (external probe) |
+
+Not in the CI: `phase6` reinstalls the runner that would run it, `phase8` is a machine outside the group.
+A release (`release.yml`) runs `secrets`, `phase3` when its roles changed, and `verify` by itself, and
+names in its summary the group phases left to run by hand.
 
 | | |
 |---|---|
-| Where | The group's Argo CD machine, runner of phase 6 (`roles/ops_runner`): same ephemeral JIT cycle and scripts as the promotion runner, registered on `mairie360/ansible` with labels `self-hosted`, `linux`, `mairie360-ops-<org_id>`, user `gh-ops` |
-| What a job may run | Only `sudo -n /usr/local/sbin/mairie360-ops <secrets\|verify> <org> <env>` (sudoers; `sudo` keeps only the `SCW_*` variables). The wrapper checks its arguments, refreshes a root-owned clone of this repository to `origin/main` (reset and clean, the commit is printed) and runs the playbook from it: a job picks the operation and the instance, never the code |
-| Inventory | `inventory/ci-<org>.yml` (tracked, WireGuard addresses only): the Argo CD machine is the controller and is reached locally; the instances over the tunnel as `ansible-ops`, with a key created on the Argo CD machine (`/etc/mairie360-ops/ssh/id_ed25519`, never copied off it), authorized on each instance only `from=` the Argo CD machine's WireGuard IP. `secrets.yml` never connects to the instances; `verify.yml` does (GDPR checks) |
-| `secrets` | Runs `secrets.yml --limit <org>-<env> -e secrets_prompt=false` against a fresh clone of Deploiment's `main`, reading every value from the vault with the key of the `ci-ansible` Scaleway application (`mairie360/Infra`, `iam/`). The sealed `secrets.yaml` goes back through an artifact to a GitHub-hosted job, which opens a pull request `chore(<env>): seal secrets` on Deploiment with the release app (none when unchanged) |
-| `verify` | Runs `verify.yml --limit <org>_argocd:<org>-<env>` |
-| Network | `gh-ops.service` blocks the tunnel and this machine's pod and Service networks except the group's instances. Its sandbox is lighter than `gh-runner.service`: the wrapper runs as root inside the unit (no `NoNewPrivileges`, no read-only system) |
+| Where | The group's Argo CD machine, runner of phase 6 (`roles/ops_runner`): same ephemeral JIT cycle and scripts as the promotion runner, registered on `mairie360/Infra` with labels `self-hosted`, `linux`, `mairie360-ops-<org_id>`, user `gh-ops` |
+| What a job may run | Only `sudo -n /usr/local/sbin/mairie360-ops ...` (sudoers; `sudo` keeps only the `SCW_*` variables). The wrapper checks its arguments against closed lists, refreshes a root-owned clone and runs `main` or an `infra-v*` tag **that is on `main`**: a job picks the operation, never the code |
+| Inventory | `inventory/ci-<org>.yml` (tracked, WireGuard addresses only): the Argo CD machine is the controller and is reached locally; the instances over the tunnel as `ansible-ops`, with a key created on the Argo CD machine (`/etc/mairie360-ops/ssh/id_ed25519`, never copied off it), authorized on each instance only `from=` the Argo CD machine's WireGuard IP |
+| Sandbox | `gh-ops.service` blocks the tunnel and this machine's pod and Service networks except the group's instances. The phases need more than it allows (sysctls, `/etc/gh-runner`): the wrapper starts them in a transient unit of their own, `mairie360-ops-site`, and the sandbox of the jobs stays as it is |
+| What the repository does not hold | The hub's public address, needed by `phase1b`: written by phase 6 in `/etc/mairie360-ops/site-vars.yml` (root only) from the workstation inventory. The team's WireGuard peers: `phase1b` keeps those of the running `wg0.conf` (`wireguard_keep_team_peers`); adding or removing one is done from a workstation |
 
 Values that are not in the vault cannot be typed in the CI: seal an instance's
 first `RESEND_API_KEY` / `COCKPIT_TOKEN` from the workstation once (they are
 then stored in the vault), or store them with `scw secret version create`.
 
-**Setup, once per group** (an operator, from the workstation):
+### When a group phase fails
 
-1. Install the runner's GitHub App on `mairie360/ansible` too (same App as the
+The phase runs outside the job: cancelling the run, or a restart of the network by `phase1b`, does
+not stop it. On the Argo CD machine: `systemctl status mairie360-ops-site`, and the whole output in
+`/var/lib/mairie360-ops/site-<env>-<phase>.log`.
+
+1. Read which machine and task failed. A phase is idempotent: when the cause is gone, run it again.
+2. **From a workstation**, with the same code: `git checkout <tag>`, your `inventory/hosts.yml`, then
+   `ansible-playbook playbooks/site.yml --limit '<org>_argocd:<org>_instances' --tags <phase> --diff`.
+3. **The tunnel is down** (`phase1b`): the instances only accept SSH through the hub, and the hub
+   only through the tunnel. Use the console of the machine at Scaleway: `wg show`, then
+   `systemctl restart wg-quick@wg0`. To get SSH back meanwhile, on that machine:
+   `ufw allow 22/tcp`; the next `phase1b` closes it again.
+4. **k3s does not come back** (`phase1`): `journalctl -u k3s`; the disaster recovery runbook is
+   `deploiment/docs/en/disaster-recovery.md`.
+
+### Setup, once per group
+
+An operator, from the workstation (`deploiment/docs/en/infra-cutover.md` has the whole order):
+
+1. Install the runner's GitHub App on `mairie360/Infra` (same App as the
    promotion runner, repository permission *Administration: Read and write*).
 2. `ansible-playbook playbooks/site.yml --limit 'mairie360_argocd:mairie360_instances' --tags ops_runner`
    (reuses the App credential of `/etc/gh-runner`, or `GITHUB_RUNNER_APP_ID` /
-   `GITHUB_RUNNER_APP_PRIVATE_KEY_FILE`).
+   `GITHUB_RUNNER_APP_PRIVATE_KEY_FILE`). Again after a change of the wrapper, or of the hub's address.
 3. Create one environment per instance, `ops-<org>-<env>`, with required
    reviewers and the deployment branch `main` only, holding the secrets
    `SCW_ACCESS_KEY` / `SCW_SECRET_KEY` (an API key of the `ci-ansible`
@@ -292,13 +319,14 @@ Turning `ops_runner_enabled` off and re-running `--tags ops_runner` removes the
 runner, the wrapper, the key, and the `ansible-ops` user of every instance.
 The workstation keeps working as before (same playbooks, `inventory/hosts.yml`).
 
-`tests/test_ops_runner.py` (wrapper, pull request script, workflow guards and
+`tests/test_ops_runner.py` (wrapper, commit script, workflow guards and
 CI inventories) and `tests/ops_runner_test.yml` (sudoers, unit) run in the CI
 job `ops-runner`.
 
 ## Usage
 
-Clone `Deploiment` next to this repo (`Devops/ansible` + `Devops/Deploiment`):
+The manifests are the folder `../deploiment` of this repository; clone `mairie360/App_versions` next to it
+(phase 4 writes `secrets.yaml` there):
 phase 4 writes each instance's `secrets.yaml` there.
 
 The real inventory is local (MAIR-708): this repository is public and must not
@@ -390,7 +418,7 @@ is skipped. Follow the runbook in `Deploiment`,
 Then commit and push the generated secrets, which Argo CD deploys from git:
 
 ```bash
-cd ../Deploiment
+cd ../deploiment
 git add clusters/<org>/instances/<env>/secrets.yaml && git commit && git push
 ```
 
@@ -673,7 +701,7 @@ ansible-playbook tests/seal_passwords_test.yml  # MAIR-599: generated secrets re
 python3 -m unittest tests/test_vault_filters.py  # MAIR-617: what is written to the vault
 bash tests/restore_sealing_keys_test.sh          # MAIR-617: sealing keys restore (scw, ssh stubbed)
 ansible-playbook tests/vault_test.yml           # MAIR-617: the vault tasks against a local stand-in of Secret Manager
-python3 tests/check_image_updater_services.py ../Deploiment  # image_updater_services = services deployed by Deploiment
+python3 tests/check_image_updater_services.py ../deploiment  # image_updater_services = services deployed by Deploiment
 ansible-lint                                    # pre-existing violations: .ansible-lint, .ansible-lint-ignore
 bash tests/mair_677_secret_scan_test.sh   # Gitleaks blocks tokens and keys, not vault ciphertext (docker)
 ```

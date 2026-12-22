@@ -18,8 +18,13 @@ locals {
   machine = var.imported_machine == null ? {} : { this = var.imported_machine }
   adopt   = var.adopt_existing ? { this = true } : {}
 
+  # In the code of the former single state, but never applied when it was split: created by the
+  # first apply here, or imported when somebody applied them in the meantime.
+  adopt_pending = var.adopt_existing && var.adopt_pending
+  pending       = local.adopt_pending ? { this = true } : {}
+
   # Keys of vault_secrets in modules/instance (tests/test_env_roots.py).
-  adopted_secrets = var.adopt_existing ? toset([
+  adopted_secrets = toset(concat(var.adopt_existing ? [
     "restic-password",
     "admin-password",
     "sealing-keys",
@@ -27,13 +32,14 @@ locals {
     "cockpit-token",
     "backup-s3-key",
     "elearning-s3-key",
+    ] : [], local.adopt_pending ? [
     "templates-s3-key",
     "templates-publish-s3-key",
-  ]) : toset([])
+  ] : []))
 
-  adopted_sources = var.adopt_existing ? toset(["metrics", "traces", "logs"]) : toset([])
+  adopted_sources = var.adopt_existing ? toset(concat(["metrics", "traces"], local.adopt_pending ? ["logs"] : [])) : toset([])
 
-  adopt_dns       = var.adopt_existing && var.dns_zone != null
+  adopt_dns       = local.adopt_pending && var.dns_zone != null
   adopted_hosts   = local.adopt_dns ? toset(["login", "project", "calendar", "message", "dashboard", "settings", "elearning", "admin", "auth"]) : toset([])
   adopted_records = local.adopt_dns ? var.machine_records : toset([])
 
@@ -143,13 +149,13 @@ import {
 }
 
 import {
-  for_each = local.adopt
+  for_each = local.pending
   to       = module.instance.scaleway_object_bucket.templates
   id       = "${local.bucket_ids.templates}@${var.project_id}"
 }
 
 import {
-  for_each = local.adopt
+  for_each = local.pending
   to       = module.instance.scaleway_object_bucket_acl.templates
   id       = "${local.bucket_ids.templates}/private@${var.project_id}"
 }

@@ -48,13 +48,22 @@ class EnvRoots(unittest.TestCase):
     def test_every_secret_and_host_of_the_modules_is_adopted(self):
         """Only what is listed is imported: a missing one would be created twice."""
         imports = (ENVS / "dev/imports.tf").read_text()
-        body = re.search(r"adopted_secrets = .*?toset\(\[(.*?)\]\)", imports, re.S).group(1)
+        body = re.search(r"adopted_secrets = toset\(concat\((.*?)\)\)", imports, re.S).group(1)
         module = (REPO / "modules/instance/main.tf").read_text()
         vault = re.search(r"vault_secrets = \{(.*?)\n  \}", module, re.S).group(1)
         self.assertEqual(set(re.findall(r'"([^"]+)"', body)), set(re.findall(r"^    ([a-z0-9-]+)\s*=", vault, re.M)))
         hosts = re.search(r"adopted_hosts\s*=.*?toset\(\[(.*?)\]\)", imports).group(1)
         default = re.search(r"default = \[(.*?)\]", (REPO / "modules/dns/variables.tf").read_text(), re.S).group(1)
         self.assertEqual(set(re.findall(r'"([^"]+)"', hosts)), set(re.findall(r'"([^"]+)"', default)))
+
+    def test_what_was_never_applied_is_created_unless_asked_otherwise(self):
+        """Infra#62: 71 resources of the single state were in the code and never applied; importing them failed."""
+        for env in ("dev", "staging", "prod"):
+            imports = (ENVS / env / "imports.tf").read_text()
+            for resource in ("scaleway_object_bucket.templates", "scaleway_object_bucket_acl.templates"):
+                self.assertRegex(imports, r"for_each = local\.pending\n\s+to\s+= module\.instance\." + re.escape(resource) + r"\n")
+            self.assertIn("local.adopt_pending && var.dns_zone != null", imports)
+            self.assertNotIn("adopt_pending", (ENVS / env / "terraform.tfvars").read_text())
 
     def test_every_resource_of_the_instance_module_is_imported(self):
         imports = (ENVS / "dev/imports.tf").read_text()

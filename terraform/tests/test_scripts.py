@@ -7,6 +7,7 @@ backend) and answers `state list` from FAKE_STATE_LIST.
 
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -143,6 +144,32 @@ class Scripts(unittest.TestCase):
             [c.split(" override")[0] for c in self.terraform_calls()],
             ["bootstrap init -input=false", "bootstrap plan"],
         )
+
+
+class MaskAddresses(unittest.TestCase):
+    """MAIR-708: plans are posted on a public pull request and in public logs."""
+
+    def mask(self, text):
+        return subprocess.run(["bash", str(REPO / "scripts/mask-addresses.sh")], input=text, capture_output=True, text=True, check=True).stdout
+
+    def test_public_addresses_are_hidden(self):
+        hidden = "<public address>"
+        for text, expected in (('public_ipv4 = "198.51.100.7"', f'public_ipv4 = "{hidden}"'), ("198.51.100.7,203.0.113.8 203.0.113.9", f"{hidden},{hidden} {hidden}"),
+                               ("203.0.113.9:443", f"{hidden}:443"), ('"2001:db8:1:2::1/64"', f'"{hidden}/64"')):
+            self.assertEqual(self.mask(text), expected)
+
+    def test_the_rest_is_left_alone(self):
+        for text in ("10.10.0.1/32 172.16.0.9 192.168.1.1 127.0.0.1 0.0.0.0/0", "v2.1.0 1.17.1 port 443 12:34:56", "fr-par/b@716a44bd-7d6f a@1.2",
+                     "Plan: 9 to import, 0 to add"):
+            self.assertEqual(self.mask(text), text)
+
+    def test_every_plan_and_apply_goes_through_it(self):
+        for name in ("terraform-plan.yml", "terraform-apply.yml"):
+            text = (REPO.parent / ".github/workflows" / name).read_text()
+            shown = re.findall(r"scripts/tf\.sh \"\$ROOT\" (?:plan|apply)[^\n]*(?:\\\n[^\n]*)?", text)
+            self.assertTrue(shown)
+            for command in shown:
+                self.assertIn("mask-addresses.sh", command)
 
 
 if __name__ == "__main__":

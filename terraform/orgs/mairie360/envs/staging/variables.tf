@@ -69,3 +69,9 @@ variable "adopt_existing" {
     error_message = "adopt_existing needs imported_machine: an environment that exists has a machine."
   }
 }
+
+variable "adopt_pending" {
+  description = "Also import the records, the templates bucket and its keys, and the logs source: true only when they were applied in the former single state before the split (docs/state-split.md). When false, the first apply creates them."
+  type        = bool
+  default     = false
+}

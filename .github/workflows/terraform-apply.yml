@@ -93,7 +93,7 @@ jobs:
           set -o pipefail
           code=0
           scripts/tf.sh "$ROOT" plan -input=false -lock=false -no-color -detailed-exitcode -out=tfplan \
-            2>&1 | tee plan.txt || code=$?
+            2>&1 | scripts/mask-addresses.sh | tee plan.txt || code=$?
           [ "$code" -eq 0 ] || [ "$code" -eq 2 ]
           echo "changes=$([ "$code" -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           scripts/plan-comment.sh "$ROOT" plan.txt "$code" >> "$GITHUB_STEP_SUMMARY"
@@ -147,7 +147,9 @@ jobs:
       # A saved plan refuses to apply when the state moved since it was made.
       - name: terraform apply of the reviewed plan
         if: needs.plan.outputs.changes == 'true'
-        run: scripts/tf.sh "$ROOT" apply -input=false -no-color tfplan
+        run: |
+          set -o pipefail
+          scripts/tf.sh "$ROOT" apply -input=false -no-color tfplan 2>&1 | scripts/mask-addresses.sh
 
       # MAIR-621/622: the Cockpit rulers take the rules of alerts/ (the reviewer
       # approved them with the run). Needs the outputs of the applied state.
