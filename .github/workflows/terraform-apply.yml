@@ -36,6 +36,11 @@ on:
       alert_rules:
         type: boolean
         default: true
+    secrets:
+      SCW_ACCESS_KEY:
+        required: false
+      SCW_SECRET_KEY:
+        required: false
 
 permissions:
   contents: read

@@ -134,6 +134,10 @@ jobs:
       contents: read
       pull-requests: write # the plan comment
     uses: ./.github/workflows/terraform-plan.yml
+    # Secrets of the environments of the called jobs: empty there unless they are named here.
+    secrets:
+      SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+      SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
 
   ansible:
     needs: changes

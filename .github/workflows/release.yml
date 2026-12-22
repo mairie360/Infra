@@ -358,6 +358,10 @@ jobs:
     needs: [plan, approve]
     if: ${{ !cancelled() && needs.approve.result == 'success' && needs.plan.outputs.infra_changed == 'true' }}
     uses: ./.github/workflows/terraform-apply.yml
+    # Secrets of the environments of the called jobs: empty there unless they are named here.
+    secrets:
+      SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+      SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
     with:
       root: orgs/mairie360/envs/${{ inputs.target }}
       ref: ${{ needs.plan.outputs.infra }}
@@ -367,6 +371,12 @@ jobs:
     needs: [plan, terraform]
     if: ${{ !cancelled() && needs.terraform.result == 'success' }}
     uses: ./.github/workflows/ops.yml
+    # Secrets of the environments of the called jobs: empty there unless they are named here.
+    secrets:
+      SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+      SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+      VERSIONS_APP_ID: ${{ secrets.VERSIONS_APP_ID }}
+      VERSIONS_APP_PK: ${{ secrets.VERSIONS_APP_PK }}
     with:
       action: secrets
       env: ${{ inputs.target }}
@@ -377,6 +387,12 @@ jobs:
     needs: [plan, secrets]
     if: ${{ !cancelled() && needs.secrets.result == 'success' && contains(fromJSON(needs.plan.outputs.phases), 'phase3') }}
     uses: ./.github/workflows/ops.yml
+    # Secrets of the environments of the called jobs: empty there unless they are named here.
+    secrets:
+      SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+      SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+      VERSIONS_APP_ID: ${{ secrets.VERSIONS_APP_ID }}
+      VERSIONS_APP_PK: ${{ secrets.VERSIONS_APP_PK }}
     with:
       action: site
       env: ${{ inputs.target }}
@@ -388,6 +404,12 @@ jobs:
     needs: [plan, secrets, site]
     if: ${{ !cancelled() && needs.secrets.result == 'success' && (needs.site.result == 'success' || needs.site.result == 'skipped') }}
     uses: ./.github/workflows/ops.yml
+    # Secrets of the environments of the called jobs: empty there unless they are named here.
+    secrets:
+      SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+      SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+      VERSIONS_APP_ID: ${{ secrets.VERSIONS_APP_ID }}
+      VERSIONS_APP_PK: ${{ secrets.VERSIONS_APP_PK }}
     with:
       action: verify
       env: ${{ inputs.target }}

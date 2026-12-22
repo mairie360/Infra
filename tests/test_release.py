@@ -361,7 +361,8 @@ class Workflows(unittest.TestCase):
         holders = set()
         for path in sorted((REPO / ".github/workflows").glob("*.yml")):
             for name, job in workflow(path.name)["jobs"].items():
-                if "VERSIONS_APP" in json.dumps(job):
+                # A caller only names the secret: its own value there is empty (environment secret).
+                if "VERSIONS_APP" in json.dumps(job) and "uses" not in job:
                     holders.add((path.name, name))
                     self.assertEqual(job["environment"], "app-versions", f"{path.name}:{name}")
                     self.assertEqual(job["runs-on"], "ubuntu-latest", "never on the Argo CD machine")

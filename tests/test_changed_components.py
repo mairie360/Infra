@@ -3,6 +3,7 @@
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -98,6 +99,20 @@ class CalledWorkflows(unittest.TestCase):
                 for asked in [called.get("permissions") or {}] + [j.get("permissions") or {} for j in called["jobs"].values()]:
                     for scope, level in asked.items():
                         self.assertLessEqual(rank[level], rank[granted.get(scope, "none")], f"{path.name}:{name} -> {uses}: {scope}")
+
+    def test_the_environment_secrets_of_a_called_workflow_are_named_by_its_caller(self):
+        """They are EMPTY otherwise, without any error (seen on the first plan). Never `inherit` (MAIR-681)."""
+        for path in sorted((REPO / ".github/workflows").glob("*.yml")):
+            for name, job in yaml.safe_load(path.read_text())["jobs"].items():
+                uses = str(job.get("uses", ""))
+                if uses.startswith("./"):
+                    text = (REPO / uses[2:]).read_text()
+                    read = set(re.findall(r"secrets\.([A-Z_]+)", text))
+                    declared = set((yaml.safe_load(text)[True]["workflow_call"] or {}).get("secrets") or {})
+                    given = job.get("secrets") or {}
+                    self.assertEqual((read, read), (declared, set(given)), f"{path.name}:{name} -> {uses}")
+                    for secret, value in given.items():
+                        self.assertEqual(value, "${{ secrets.%s }}" % secret)
 
     def test_the_terraform_pipeline_gets_its_two_reads(self):
         self.assertEqual(CI["jobs"]["terraform"]["permissions"], {"contents": "read", "packages": "read"})

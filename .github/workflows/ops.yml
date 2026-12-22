@@ -60,6 +60,15 @@ on:
       ref:
         type: string
         required: true
+    secrets:
+      SCW_ACCESS_KEY:
+        required: false
+      SCW_SECRET_KEY:
+        required: false
+      VERSIONS_APP_ID:
+        required: false
+      VERSIONS_APP_PK:
+        required: false
 
 permissions:
   contents: read

@@ -10,6 +10,11 @@ name: Plan
 
 on:
   workflow_call:
+    secrets:
+      SCW_ACCESS_KEY:
+        required: false
+      SCW_SECRET_KEY:
+        required: false
 
 permissions:
   contents: read
