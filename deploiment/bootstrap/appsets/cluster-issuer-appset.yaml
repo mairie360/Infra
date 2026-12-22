@@ -1,0 +1,59 @@
+# cert-manager ClusterIssuers (bootstrap/cluster-addons/), on every INSTANCE
+# machine, read at the machine's own revision (MAIR-346).
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: cluster-issuers
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  # MAIR-710: deleting this ApplicationSet, or a cluster leaving its
+  # generator, removes the Application only, never the add-on on the instance
+  # (CRDs included: deleting the SealedSecret CRD would delete every Secret).
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  # Instance clusters only (mairie360.fr/role=instance). Depends on
+  # cert-manager (ClusterIssuer CRD): the retry policy absorbs the initial
+  # "CRD not found".
+  generators:
+    # See cert-manager-appset.yaml: the machine's revision is the `infra:` tag of its
+    # environment in App_versions, main for dev.
+    - matrix:
+        generators:
+          - clusters:
+              selector:
+                matchLabels:
+                  mairie360.fr/role: instance
+          - git:
+              repoURL: https://github.com/mairie360/App_versions.git
+              revision: main
+              requeueAfterSeconds: 60
+              files:
+                - path: 'envs/{{ index .metadata.labels "mairie360.fr/env" }}/versions.yaml'
+  template:
+    metadata:
+      name: 'cluster-issuers-{{ .name }}'
+    spec:
+      project: mairie360-platform
+      source:
+        repoURL: https://github.com/mairie360/Infra.git
+        targetRevision: '{{ if eq (index .metadata.labels "mairie360.fr/env") "dev" }}main{{ else }}{{ .infra }}{{ end }}'
+        path: deploiment/bootstrap/cluster-addons
+        directory:
+          recurse: false
+      destination:
+        server: '{{ .server }}'
+        namespace: cert-manager
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+        retry:
+          limit: 20
+          backoff:
+            duration: 15s
+            maxDuration: 3m
+            factor: 2
+        syncOptions:
+          - ServerSideApply=true

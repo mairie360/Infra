@@ -1,0 +1,69 @@
+# Sous-chart liquibase — Job de migration de schéma.
+#
+# Sous ArgoCD, le Job est un hook de phase "Sync" en vague 1 : il s'exécute
+# à CHAQUE synchronisation, après que la base (vague 0) est prête, et
+# bloque les vagues suivantes (APIs…) tant qu'il n'a pas réussi. Il est
+# supprimé et recréé à chaque sync (nom stable, pas de timestamp).
+#
+# Avec `helm install` seul, c'est un Job ordinaire : l'initContainer
+# attend la base.
+
+enabled: true
+
+image:
+  repository: ghcr.io/mairie360/liquibase-migrations
+  # No default (MAIR-236): an instance without an explicit tag must fail to
+  # render, not silently pull whatever `latest` currently points to. Set it
+  # per instance (clusters/<org>/instances/<env>/values.yaml).
+  tag: ""
+  pullPolicy: Always
+
+# pg_isready for the wait-for-db initContainer. Pinned (MAIR-414).
+waitImage:
+  repository: postgres
+  tag: "18.7-alpine"
+
+db:
+  port: 5432
+  name: "mairie_db"
+
+changelogFile: "changelog.xml"
+
+# MAIR-414: ADMIN_EMAIL / ADMIN_PASSWORD (argon2id hash) must be in the
+# database secret, or the Job fails before migrating. Only the e2e and a local
+# `helm install` turn it off, to keep the Database template admin account.
+adminAccount:
+  required: true
+
+# Test accounts of the external attack campaigns (Database's
+# repeatable/common/seed_test_accounts.sql): one account per role plus two more
+# User accounts, @example.invalid. When enabled, the Job passes
+# -Dtest_accounts_password from TEST_ACCOUNTS_PASSWORD (argon2id hash) of the
+# database secret, sealed by scripts/seal-secrets.sh; an unsealed key only
+# skips the seed. Dev and staging only: clusters/_base/prod.yaml sets
+# `forbidden`, which makes a prod instance that enables them fail to render.
+testAccounts:
+  enabled: false
+  forbidden: false
+backoffLimit: 3
+# Le Job terminé est nettoyé automatiquement (utile hors ArgoCD).
+ttlSecondsAfterFinished: 3600
+
+# MAIR-414: uid 1001 is the `liquibase` user of liquibase/liquibase, the base
+# of ghcr.io/mairie360/liquibase-migrations; the JVM only writes to /tmp
+# (emptyDir). pg_isready in the initContainer runs under the same uid.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1001
+  runAsGroup: 1001
+  seccompProfile:
+    type: RuntimeDefault
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+resources:
+  requests: { memory: "128Mi", cpu: "100m" }
+  limits:   { memory: "512Mi", cpu: "1000m" }

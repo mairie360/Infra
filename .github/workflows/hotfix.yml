@@ -1,0 +1,217 @@
+# Hotfix of prod (MAIR-1371): changes the version of ONE service, from what prod runs now.
+#
+# For a fix that cannot wait for what staging holds. The version is one its repository already
+# released (X.Y.Z, promote-prod.yml: its own gates ran). `infra:` does not move, no other service
+# does, staging is not read. Everything else goes through release.yml.
+# The acceptance of the delivered tickets is checked and shown, `reason` standing for its
+# exception; a feature flag prod turns on without validation still refuses it.
+# Afterwards, release the fix through dev and staging too: the next release would otherwise put
+# the former version back (deploiment/docs/en/releases.md).
+name: Hotfix
+
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        description: Image to change
+        type: choice
+        options: [auth-api, mairie360-api, compliance-api, bff-mairie360, login-front, mairie360-front, database, liquibase-migrations]
+        required: true
+      version:
+        description: Released version (X.Y.Z)
+        type: string
+        required: true
+      reason:
+        description: What it fixes and who decided (ticket)
+        type: string
+        required: true
+
+# The same group as a prod release: never both at once.
+concurrency:
+  group: release-prod
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Plan and check the hotfix
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      changed: ${{ steps.plan.outputs.changed }}
+      infra: ${{ steps.plan.outputs.infra }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/App_versions
+          ref: main
+          fetch-depth: 0
+          path: app_versions
+          persist-credentials: false
+      - run: python3 -m pip install --user pyyaml==6.0.3
+      - name: Log in to GHCR
+        run: echo "${{ github.token }}" | skopeo login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+      - name: Plan
+        id: plan
+        env:
+          SERVICE: ${{ inputs.service }}
+          VERSION: ${{ inputs.version }}
+          REASON: ${{ inputs.reason }}
+        run: |
+          [ -n "${REASON// }" ] || { echo "::error::a hotfix needs its reason"; exit 1; }
+          ./scripts/release_plan.py hotfix --service "$SERVICE" --version "$VERSION" \
+            --versions-repo app_versions --out release-plan | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-plan
+          path: release-plan
+          retention-days: 90
+
+  checks:
+    name: Manifests, secrets and tickets
+    needs: plan
+    if: needs.plan.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -m pip install --user pyyaml==6.0.3
+      - id: tree
+        uses: ./.github/actions/release-tree
+        with:
+          env: prod
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+        with:
+          version: v4.3.3
+      - name: Manifests, image and secrets of prod
+        working-directory: release-tree
+        run: |
+          helm dependency build ./charts/mairie360-stack
+          for instance in clusters/*/instances/prod; do
+            mapfile -t files < <(./scripts/instance-values.sh "$instance")
+            args=(); for f in "${files[@]}"; do args+=(-f "$f"); done
+            helm lint ./charts/mairie360-stack --strict "${args[@]}"
+          done
+          ./scripts/check-image-tags.sh
+          ./scripts/check-instance-secrets.sh clusters/*/instances/prod
+      - name: Delivered tickets and prod flags against the REC board
+        working-directory: release-tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          N8N_WEBHOOK_SECRET: ${{ secrets.N8N_WEBHOOK_SECRET }}
+          CURRENT: ${{ steps.tree.outputs.current }}
+          PROMOTED: ${{ steps.tree.outputs.promoted }}
+          EXCEPTION: ${{ inputs.reason }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          ./scripts/recette.py gate --current "$CURRENT" --promoted "$PROMOTED" \
+            --exception "$EXCEPTION" --run-url "$RUN_URL" --summary "$GITHUB_STEP_SUMMARY"
+
+  approve:
+    name: Approve the hotfix
+    needs: [plan, checks]
+    runs-on: ubuntu-latest
+    environment: promote-prod
+    steps:
+      - run: echo "approved"
+
+  write:
+    name: Write App_versions
+    needs: [plan, checks, approve]
+    if: >-
+      ${{ needs.approve.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Holds the key of the app that writes App_versions: branch main only, no reviewer (the
+    # approval came first).
+    environment: app-versions
+    outputs:
+      commit: ${{ steps.commit.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -m pip install --user pyyaml==6.0.3
+      - id: tree
+        uses: ./.github/actions/release-tree
+        with:
+          env: prod
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+        with:
+          version: v4.3.3
+      # Again, and blocking: the ansible secrets of this release may just have sealed new keys
+      # (MAIR-414: staging and prod once moved with a Secret their pods needed not sealed).
+      - name: Every Secret the pods reference is sealed
+        working-directory: release-tree
+        env:
+          TARGET: prod
+        run: |
+          helm dependency build ./charts/mairie360-stack
+          ./scripts/check-instance-secrets.sh clusters/*/instances/"$TARGET"
+      - name: Token of the versions app on App_versions
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.VERSIONS_APP_ID }}
+          private-key: ${{ secrets.VERSIONS_APP_PK }}
+          owner: ${{ github.repository_owner }}
+          repositories: App_versions
+          permission-contents: write
+      - name: Check App_versions out to write it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/App_versions
+          ref: main
+          path: app_versions_write
+          token: ${{ steps.app_token.outputs.token }}
+          # versions-commit.sh pushes with it; it is the last step of the job.
+          persist-credentials: true
+      - name: Commit
+        id: commit
+        env:
+          TARGET: prod
+          REASON: ${{ inputs.reason }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: ./scripts/versions-commit.sh app_versions_write "$TARGET" release-plan/before.yaml release-plan/after.yaml "$REASON" | tee -a "$GITHUB_OUTPUT"
+
+  jira:
+    name: Sync the Jira acceptance tickets
+    needs: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -m pip install --user pyyaml==6.0.3
+      - id: tree
+        uses: ./.github/actions/release-tree
+        with:
+          env: prod
+      - name: Move the tickets of what the environment now runs
+        working-directory: release-tree
+        env:
+          # The service repositories are public: the run's token reads their compares.
+          GH_TOKEN: ${{ github.token }}
+          N8N_WEBHOOK_SECRET: ${{ secrets.N8N_WEBHOOK_SECRET }}
+          TARGET: prod
+          CURRENT: ${{ steps.tree.outputs.current }}
+          PROMOTED: ${{ steps.tree.outputs.promoted }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          ./scripts/jira-recette-sync.py --env "$TARGET" --before "$CURRENT" --after "$PROMOTED" \
+            --run-url "$RUN_URL" --summary "$GITHUB_STEP_SUMMARY"

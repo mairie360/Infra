@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# MAIR-346: the root `platform` Application applies bootstrap/appsets/ from
+# `main` to every machine at once, so a chart version or a revision written in
+# an instance AppSet would reach prod on merge, skipping staging.
+# scripts/check-bootstrap-revisions.sh must pass on the repo and refuse each
+# way of bringing that back (on a throwaway copy of bootstrap/).
+set -uo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+SCRIPT="$ROOT/scripts/check-bootstrap-revisions.sh"
+TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
+
+FAILED=0
+expect() { # expect <pass|fail> <description> <bootstrap dir>
+  local got=pass
+  "$SCRIPT" "$3" >/dev/null 2>&1 || got=fail
+  if [ "$got" = "$1" ]; then echo "  OK    $2: $got"; else echo "  FAIL  $2: expected $1, got $got"; FAILED=1; fi
+}
+# mutate <name> <file under bootstrap/> <python expression on s>: copy of
+# bootstrap/ with one file rewritten, prints its path.
+mutate() {
+  local dir="$TMP/$1"
+  cp -r "$ROOT/bootstrap" "$dir"
+  python3 - "$dir/$2" "$3" <<'PY'
+import re, sys
+p, expr = sys.argv[1], sys.argv[2]
+s = open(p).read()
+new = eval(expr)
+assert new != s, "mutation changed nothing"
+open(p, "w").write(new)
+PY
+  echo "$dir"
+}
+
+expect pass "the repository's bootstrap/" "$ROOT/bootstrap"
+
+expect fail "traefik read from its Helm repository again" "$(mutate chart appsets/traefik-appset.yaml \
+  "re.sub(r'targetRevision: .*', 'targetRevision: 41.6.0', s.replace('repoURL: https://github.com/mairie360/Infra.git', 'repoURL: https://traefik.github.io/charts\n        chart: traefik'))")"
+
+expect fail "cert-manager pinned to main" "$(mutate main appsets/cert-manager-appset.yaml \
+  "re.sub(r'targetRevision: .*', 'targetRevision: main', s)")"
+
+expect fail "sealed-secrets no longer paired with its environment's versions.yaml" "$(mutate versions appsets/sealed-secrets-appset.yaml \
+  "s.replace('envs/{{ index .metadata.labels \"mairie360.fr/env\" }}/versions.yaml', 'envs/*/versions.yaml')")"
+
+expect fail "sealed-secrets versions read from a branch" "$(mutate branch appsets/sealed-secrets-appset.yaml \
+  "s.replace('revision: main', 'revision: staging')")"
+
+expect fail "cluster-issuers without goTemplate" "$(mutate gotemplate appsets/cluster-issuer-appset.yaml \
+  "s.replace('  goTemplate: true\n', '')")"
+
+expect fail "traefik read outside bootstrap/" "$(mutate path appsets/traefik-appset.yaml \
+  "s.replace('path: deploiment/bootstrap/addons/traefik', 'path: charts/traefik')")"
+
+expect fail "an IP in cert-manager's values (MAIR-157)" "$(mutate ip addons/cert-manager/values.yaml \
+  "s + '\n# dns01 resolver 51.15.0.1\n'")"
+
+expect fail "a front hostname in cert-manager's values (MAIR-157)" "$(mutate host addons/cert-manager/values.yaml \
+  "s + '\n  extraArgs: [--dns01-recursive-nameservers=login.example.org:53]\n'")"
+
+expect fail "an IPv6 address in cert-manager's AppSet (MAIR-157)" "$(mutate ipv6 appsets/cert-manager-appset.yaml \
+  "s + '\n# resolver 2001:db8::53\n'")"
+
+expect fail "an instance selector written with matchExpressions, pinned to main" "$(mutate expr appsets/cert-manager-appset.yaml \
+  "re.sub(r'targetRevision: .*', 'targetRevision: main', re.sub(r'matchLabels:\n( +)mairie360.fr/role: instance', r'matchExpressions: [{key: mairie360.fr/role, operator: In, values: [instance]}]', s))")"
+
+# An instance AppSet named *.yml is checked too.
+dir="$TMP/yml"; cp -r "$ROOT/bootstrap" "$dir"
+sed "s/targetRevision: .*/targetRevision: main/" \
+  "$dir/appsets/sealed-secrets-appset.yaml" > "$dir/appsets/sealed-secrets-appset.yml"
+rm "$dir/appsets/sealed-secrets-appset.yaml"
+expect fail "an instance AppSet named *.yml, pinned to main" "$dir"
+
+# The revision expression itself, evaluated with Helm's Go template engine (Argo CD's goTemplate
+# has the same functions): main for dev, the `infra:` tag elsewhere.
+mkdir -p "$TMP/expr/templates"
+printf 'apiVersion: v2\nname: expr\nversion: 0.1.0\n' > "$TMP/expr/Chart.yaml"
+E=$(python3 - "$ROOT/bootstrap/appsets/traefik-appset.yaml" <<'PY'
+import sys, yaml
+print(yaml.safe_load(open(sys.argv[1]))["spec"]["template"]["spec"]["source"]["targetRevision"])
+PY
+)
+printf 'kind: ConfigMap\nrev: "{{ with .Values.cluster }}%s{{ end }}"\n' "$E" > "$TMP/expr/templates/r.yaml"
+for c in "dev|main" "staging|infra-v2.3.0" "prod|infra-v2.3.0"; do
+  got=$(helm template e "$TMP/expr" --set-string "cluster.metadata.labels.mairie360\.fr/env=${c%%|*}" \
+    --set-string cluster.infra=infra-v2.3.0 2>&1 | sed -n 's/^rev: "\{0,1\}\([^"]*\)"\{0,1\}$/\1/p')
+  if [ "$got" = "${c#*|}" ]; then echo "  OK    ${c%%|*} reads bootstrap/ at $got"
+  else echo "  FAIL  ${c%%|*}: expected ${c#*|}, got $got"; FAILED=1; fi
+done
+
+exit "$FAILED"

@@ -1,0 +1,90 @@
+# Fronts subchart: one Deployment + one Service per entry of `instances`.
+# Each front is exposed on https://<name minus "-front">.<global.domain>
+# by the parent chart's Ingress (templates/ingress.yaml).
+
+resources:
+  requests: { memory: "64Mi", cpu: "50m" }
+  limits:   { memory: "256Mi", cpu: "500m" }
+
+# Container hardening (MAIR-229). Every pod runs as a fixed non-root uid/gid:
+# 1001:1001 is `nextjs`:`nodejs` created by every front Dockerfile
+# (`useradd --uid 1001 nextjs`, files chowned nextjs:nodejs).
+# A numeric runAsUser is what lets `runAsNonRoot: true` pass the kubelet check
+# even on an image whose Dockerfile declares no numeric USER.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1001
+  runAsGroup: 1001
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  # Next.js (standalone) writes its image-optimisation and fetch cache to
+  # /app/.next/cache; that directory and /tmp are emptyDirs below. The pages
+  # are rendered dynamically (CSP nonce), so no ISR output is written under
+  # /app/.next/server.
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  capabilities:
+    drop: ["ALL"]
+  seccompProfile:
+    type: RuntimeDefault
+
+# No workload calls the Kubernetes API: do not mount the namespace's
+# default ServiceAccount token into the pods.
+automountServiceAccountToken: false
+
+# Writable emptyDir volumes mounted over the read-only root filesystem.
+writableDirs:
+  - name: tmp
+    mountPath: /tmp
+    sizeLimit: 64Mi
+  - name: next-cache
+    mountPath: /app/.next/cache
+    sizeLimit: 256Mi
+
+strategy:
+  maxSurge: 0
+  maxUnavailable: 1
+
+commonEnv:
+  - name: NODE_ENV
+    value: "production"
+
+# Fronts that relay the ingress's client IP headers to BFF_user
+# (TRUST_INGRESS_IP_HEADERS, MAIR-414, see templates/_helpers.tpl). Only
+# Login_Web_Service reads it.
+trustIngressIpHeadersInstances:
+  - login-front
+  # The single front: session renewal and end (auth API rate limits) and the
+  # per-client cap of its WebSocket relay need the agent's address.
+  - mairie360-front
+# Fronts that serve the legal notice and the privacy policy and get
+# LEGAL_CONFIG (global.legal as JSON, MAIR-292). The other fronts link to the
+# login front's pages through LOGIN_FRONT_URL.
+legalConfigInstances:
+  - login-front
+
+# Fronts that sign in against the authentication API directly and get
+# AUTH_API_URL, once global.apis.instances declares
+# auth-api. The login front is the only one: the single front renews and ends
+# sessions through its BFF.
+authApiInstances:
+  - login-front
+
+# Set per environment:
+#   instances:
+#     login-front:
+#       enabled: true
+#       port: 5000
+#       image: { repository: ghcr.io/mairie360/login-front, tag: "dev-abc1234" }
+#     mairie360-front:
+#       enabled: true
+#       port: 5000
+#       host: app        # public host label (default: the name without "-front")
+#       image: { repository: ghcr.io/mairie360/mairie360-front, tag: "dev-abc1234" }
+#       probePath: /api/health   # path of the liveness and readiness probes (default "/",
+#                                # a full page render: set it once the image serves a static route)
+# COOKIE_DOMAIN is not set here: fronts.commonEnv derives `.<global.domain>` for every front (MAIR-747).
+instances: {}

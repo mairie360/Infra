@@ -1,0 +1,117 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "mairie360-stack values (MAIR-541)",
+  "description": "Closed list of the top-level keys and of the `global` keys: a misspelled key in an instance values.yaml fails helm lint / template / install instead of being ignored. Sub-sections stay open on purpose; tighten them when a typo there bites.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "APIs": {},
+    "BFFs": {},
+    "Fronts": {},
+    "backup": {},
+    "database": {},
+    "extraObjects": {},
+    "global": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "apis": {},
+        "auth": {},
+        "bffs": {},
+        "compliance": {},
+        "database": {},
+        "domain": {
+          "type": "string"
+        },
+        "elearningBucket": {},
+        "emailFrom": {},
+        "features": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "all": { "type": "boolean" },
+            "enabled": { "type": "array", "items": { "type": "string" } },
+            "allForbidden": { "type": "boolean" }
+          }
+        },
+        "imagePullSecret": {},
+        "ingressController": {},
+        "ingressNamespace": {},
+        "jwt": {},
+        "legal": {},
+        "monitoringNamespace": {},
+        "networkPolicy": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
+        },
+        "observability": {},
+        "secrets": {},
+        "templatesBucket": {},
+        "timezone": {
+          "type": "string",
+          "pattern": "^(UTC|[A-Z][A-Za-z_]+(/[A-Z][A-Za-z0-9_+-]*)+)$"
+        },
+        "trustedProxyCIDRs": {},
+        "versions": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[a-z0-9][a-z0-9-]*$" },
+          "additionalProperties": { "type": "string", "pattern": "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$" }
+        },
+        "unsealedInstances": {}
+      }
+    },
+    "image": {},
+    "ingress": {
+      "type": "object",
+      "properties": {
+        "redirects": {
+          "type": ["object", "null"],
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+          }
+        },
+        "websocket": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "paths": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "pattern": "^/[^\\s]*$"
+                }
+              }
+            },
+            "timeoutSeconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "rateLimit": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "perMinute": {"type": "integer", "minimum": 0},
+                "burst": {"type": "integer", "minimum": 1}
+              }
+            },
+            "annotations": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
+    "liquibase": {},
+    "observability": {},
+    "redis": {},
+    "retention": {},
+    "secrets": {}
+  }
+}

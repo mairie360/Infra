@@ -1,0 +1,188 @@
+# Versions the infrastructure and deploys it on dev (MAIR-1371, MAIR-1473).
+#
+# After a green CI on main: semantic-release reads the commits, tags the commit infra-vX.Y.Z when
+# they call for a release, then this version goes to dev like a release goes to staging:
+# terraform apply of envs/dev, ansible secrets, phase3 when its roles changed, verify, and last
+# `infra:` of envs/dev/versions.yaml in App_versions, i.e. only once everything succeeded. That
+# value is what a release to staging copies. (Argo CD's dev reads the manifests of main directly.)
+#
+# Off until the repository variable INFRA_RELEASES is `true`: the first run needs the Terraform
+# states split, App_versions and the runner of this repository (deploiment/docs/en/infra-cutover.md).
+name: Release to dev
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+# One at a time, each one kept: a skipped tag would never have run on dev.
+concurrency:
+  group: release-dev
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: Version
+    if: >-
+      vars.INFRA_RELEASES == 'true'
+      && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # the tag and its GitHub release
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      phases: ${{ steps.plan.outputs.phases }}
+    steps:
+      # semantic-release refuses to release a commit behind main: the newest one releases both.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - run: git checkout -B main
+      - name: Semantic Release
+        id: semantic
+        uses: cycjimmy/semantic-release-action@ad51787758d9654d5a75150a89a6fa9b3ccef95e # v8.1.4
+        with:
+          extra_plugins: |
+            conventional-changelog-conventionalcommits@7.0.2
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # The run's own ref is the default branch: name the one the version belongs to.
+          GITHUB_REF: refs/heads/main
+      - name: Tag of the version
+        id: tag
+        env:
+          PUBLISHED: ${{ steps.semantic.outputs.new_release_published }}
+          VERSION: ${{ steps.semantic.outputs.new_release_version }}
+        run: |
+          if [ "$PUBLISHED" = true ]; then echo "tag=infra-v$VERSION" >> "$GITHUB_OUTPUT"
+          else echo "No release: these commits change nothing that is deployed." >> "$GITHUB_STEP_SUMMARY"; fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.tag.outputs.tag != ''
+        with:
+          repository: ${{ github.repository_owner }}/App_versions
+          ref: main
+          fetch-depth: 0
+          path: app_versions
+          persist-credentials: false
+      - run: python3 -m pip install --user pyyaml==6.0.3
+        if: steps.tag.outputs.tag != ''
+      - name: Phases to run
+        id: plan
+        if: steps.tag.outputs.tag != ''
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          git fetch --quiet --tags origin main
+          ./scripts/release_plan.py dev --infra "$TAG" --versions-repo app_versions --out release-plan | tee -a "$GITHUB_OUTPUT"
+
+  terraform:
+    needs: version
+    if: needs.version.outputs.tag != ''
+    uses: ./.github/workflows/terraform-apply.yml
+    # Secrets of the environments of the called jobs: empty there unless they are named here.
+    secrets:
+      SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+      SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+    with:
+      root: orgs/mairie360/envs/dev
+      ref: ${{ needs.version.outputs.tag }}
+
+  secrets:
+    needs: [version, terraform]
+    uses: ./.github/workflows/ops.yml
+    # Secrets of the environments of the called jobs: empty there unless they are named here.
+    secrets:
+      SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+      SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+      VERSIONS_APP_ID: ${{ secrets.VERSIONS_APP_ID }}
+      VERSIONS_APP_PK: ${{ secrets.VERSIONS_APP_PK }}
+    with:
+      action: secrets
+      env: dev
+      ref: ${{ needs.version.outputs.tag }}
+
+  site:
+    needs: [version, secrets]
+    if: contains(fromJSON(needs.version.outputs.phases), 'phase3')
+    uses: ./.github/workflows/ops.yml
+    # Secrets of the environments of the called jobs: empty there unless they are named here.
+    secrets:
+      SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+      SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+      VERSIONS_APP_ID: ${{ secrets.VERSIONS_APP_ID }}
+      VERSIONS_APP_PK: ${{ secrets.VERSIONS_APP_PK }}
+    with:
+      action: site
+      env: dev
+      phase: phase3
+      ref: ${{ needs.version.outputs.tag }}
+
+  verify:
+    needs: [version, secrets, site]
+    if: ${{ !cancelled() && needs.secrets.result == 'success' && (needs.site.result == 'success' || needs.site.result == 'skipped') }}
+    uses: ./.github/workflows/ops.yml
+    # Secrets of the environments of the called jobs: empty there unless they are named here.
+    secrets:
+      SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+      SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+      VERSIONS_APP_ID: ${{ secrets.VERSIONS_APP_ID }}
+      VERSIONS_APP_PK: ${{ secrets.VERSIONS_APP_PK }}
+    with:
+      action: verify
+      env: dev
+      ref: ${{ needs.version.outputs.tag }}
+
+  write:
+    name: Write infra for dev
+    needs: [version, verify]
+    if: ${{ !cancelled() && needs.verify.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: app-versions
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: python3 -m pip install --user pyyaml==6.0.3
+      - name: Token of the versions app on App_versions
+        id: app_token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: ${{ secrets.VERSIONS_APP_ID }}
+          private-key: ${{ secrets.VERSIONS_APP_PK }}
+          owner: ${{ github.repository_owner }}
+          repositories: App_versions
+          permission-contents: write
+      - name: Check App_versions out to write it
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ github.repository_owner }}/App_versions
+          ref: main
+          fetch-depth: 0
+          path: app_versions_write
+          token: ${{ steps.app_token.outputs.token }}
+          persist-credentials: true
+      # Planned again here: the services of dev moved while the infrastructure was applied.
+      - name: Commit
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          ACTOR: ${{ github.actor }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          for attempt in 1 2 3; do
+            git -C app_versions_write fetch --quiet origin main
+            rm -rf release-plan
+            ./scripts/release_plan.py dev --infra "$TAG" --versions-repo app_versions_write --out release-plan
+            if ./scripts/versions-commit.sh app_versions_write dev release-plan/before.yaml release-plan/after.yaml "Applied on dev"; then exit 0; fi
+            echo "dev moved meanwhile ($attempt/3)"
+          done
+          exit 1

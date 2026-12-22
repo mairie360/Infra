@@ -1,0 +1,103 @@
+{{- /*
+Base network policy of the namespace.
+
+NetworkPolicies ADD UP: there is no "deny" that wins over an "allow". So a
+default-deny is set on every pod, then each (sub)chart opens ONLY the flow
+it needs:
+
+  ingress-controller ─► fronts ─► bffs ─► apis ─► postgres / redis
+                                   └──────────────► redis
+                        (liquibase migration ──────► postgres)
+         core-api ─► compliance-api                 (MAIR-498, global.compliance.enabled)
+
+Any permissive policy (podSelector: {} + namespaceSelector: {}) would cancel
+everything: never add one.
+*/ -}}
+{{- if .Values.global.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "mairie360.fullname" . }}-default-deny
+  labels:
+    {{- include "mairie360.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    {{- if .Values.global.networkPolicy.egressDefaultDeny }}
+    - Egress
+    {{- end }}
+{{- if .Values.global.networkPolicy.egressDefaultDeny }}
+---
+# With egress denied by default, DNS is the first thing to break. The
+# components of egressDeniedComponents (Postgres, Redis) get nothing at all,
+# not even DNS: they never open a connection. External destinations are
+# opened by name in templates/egress-fqdn-policy.yaml (Cilium toFQDNs).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "mairie360.fullname" . }}-allow-egress
+  labels:
+    {{- include "mairie360.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  {{- with .Values.global.networkPolicy.egressDeniedComponents }}
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/component
+        operator: NotIn
+        values: {{ toJson . }}
+  {{- else }}
+  podSelector: {}
+  {{- end }}
+  policyTypes:
+    - Egress
+  egress:
+    # Cluster DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    # The whole application namespace (inbound flows are filtered already)
+    - to:
+        - podSelector: {}
+    {{- with .Values.global.networkPolicy.egressAllowCIDRs }}
+    # External destinations declared by address
+    - to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+    {{- end }}
+{{- end }}
+{{- if .Values.global.monitoringNamespace }}
+---
+# Prometheus doit pouvoir scraper les pods.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "mairie360.fullname" . }}-allow-monitoring
+  labels:
+    {{- include "mairie360.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.global.monitoringNamespace }}
+{{- end }}
+{{- end }}

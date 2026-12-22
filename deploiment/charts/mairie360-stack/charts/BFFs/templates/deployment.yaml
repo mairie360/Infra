@@ -1,0 +1,94 @@
+{{- range $bffName, $bffConfig := .Values.instances }}
+{{- if $bffConfig.enabled }}
+{{- $ctx := dict "root" $ "name" $bffName }}
+{{- $port := $bffConfig.port | default 4000 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $.Release.Name }}-{{ $bffName }}
+  labels:
+    {{- include "bffs.labels" $ | nindent 4 }}
+    app.kubernetes.io/name: {{ $bffName }}
+    app: {{ $bffName }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"
+spec:
+  replicas: {{ $bffConfig.replicaCount | default 1 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: {{ $.Values.strategy.maxSurge }}
+      maxUnavailable: {{ $.Values.strategy.maxUnavailable }}
+  selector:
+    matchLabels:
+      {{- include "bffs.instanceSelectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "bffs.instancePodLabels" $ctx | nindent 8 }}
+    spec:
+      automountServiceAccountToken: {{ $.Values.automountServiceAccountToken }}
+      terminationGracePeriodSeconds: {{ $.Values.terminationGracePeriodSeconds }}
+      {{- /* The single BFF is a Rust image running as uid 10001, the
+           Node BFFs run as `node` (1000): an instance may set its own. */}}
+      {{- with ($bffConfig.podSecurityContext | default $.Values.podSecurityContext) }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with $.Values.global.imagePullSecret }}
+      imagePullSecrets:
+        - name: {{ . }}
+      {{- end }}
+      containers:
+        - name: {{ $bffName }}
+          image: "{{ include "mairie360.image" (dict "context" $ "image" $bffConfig.image "key" (printf "BFFs.instances.%s.image" $bffName)) }}"
+          imagePullPolicy: {{ $bffConfig.image.pullPolicy | default "IfNotPresent" }}
+          securityContext:
+            {{- toYaml $.Values.containerSecurityContext | nindent 12 }}
+          ports:
+            - name: http
+              containerPort: {{ $port }}
+          env:
+            {{- include "bffs.commonEnv" $ctx | nindent 12 }}
+            {{- include "mairie360.featureFlagsEnv" $ | nindent 12 }}
+            - name: PORT
+              value: {{ $port | quote }}
+            {{- with $bffConfig.env }}
+            {{- include "mairie360.instanceEnv" (dict "root" $ "env" . "where" (printf "BFFs.instances.%s.env" $bffName)) | nindent 12 }}
+            {{- end }}
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            initialDelaySeconds: 20
+            periodSeconds: 30
+          readinessProbe:
+            httpGet: { path: /health, port: http }
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          {{- with $.Values.preStopSleepSeconds }}
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ . }}
+          {{- end }}
+          resources:
+            {{- toYaml ($bffConfig.resources | default $.Values.resources) | nindent 12 }}
+          {{- with $.Values.writableDirs }}
+          volumeMounts:
+            {{- range . }}
+            - name: {{ .name }}
+              mountPath: {{ .mountPath }}
+            {{- end }}
+          {{- end }}
+      {{- with $.Values.writableDirs }}
+      volumes:
+        {{- range . }}
+        - name: {{ .name }}
+          emptyDir:
+            {{- with .sizeLimit }}
+            sizeLimit: {{ . }}
+            {{- end }}
+        {{- end }}
+      {{- end }}
+{{- end }}
+{{- end }}

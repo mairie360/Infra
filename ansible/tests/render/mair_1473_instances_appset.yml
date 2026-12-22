@@ -1,0 +1,15 @@
+---
+# Renders the instances ApplicationSet with app_versions_envs into OUT (mair_1473_instances_appset_test.sh).
+- name: Render the instances ApplicationSet
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Load the shared group variables
+      ansible.builtin.include_vars:
+        file: ../../inventory/group_vars/all.yml
+    - name: Render the template
+      ansible.builtin.copy:
+        content: "{{ lookup('ansible.builtin.template', '../../roles/k8s_argocd/templates/instances-appset.yaml.j2', template_vars={'org_id': 'mairie360', 'app_versions_envs': envs}) }}"
+        dest: "{{ out }}"
+        mode: "0644"

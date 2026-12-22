@@ -1,0 +1,138 @@
+# backup subchart (MAIR-119) — a CronJob that streams `pg_dump -Fc` straight
+# into `restic backup --stdin`, pointed at an S3-compatible bucket.
+#
+# restic gives us, for free, what a plain pg_dump on the local PVC never had:
+# encryption at rest (RESTIC_PASSWORD), deduplication, and retention/pruning
+# (`restic forget --prune`). The dump never touches disk on either side.
+#
+# Disabled by default: a real S3 bucket, access keys and RESTIC_PASSWORD must
+# exist and be sealed into `<release>-backup-secret` (scripts/seal-secrets.sh)
+# before this can render. See the umbrella chart's instance values files for
+# the per-environment `schedule` / `retention` / `s3.*` overrides.
+enabled: false
+
+# pg_dump must never be older than the Postgres server it talks to (it
+# refuses newer servers). The server image is postgres:18.x — do NOT reuse
+# the liquibase Job's postgres:17-alpine client for this.
+image:
+  repository: postgres
+  # Exact minor (MAIR-414), bumped by Renovate.
+  tag: "18.7-alpine"
+  pullPolicy: IfNotPresent
+
+# restic isn't in the postgres:alpine image. An initContainer copies its static
+# binary from the official image (MAIR-414), pinned: no package install at
+# every run, and the Job runs as uid 70 on a read-only root filesystem.
+restic:
+  image:
+    repository: restic/restic
+    tag: "0.20.0"
+
+# Standard cron expression, evaluated in the cluster's timezone (UTC).
+# Every 6 h: at most 6 h of writes lost (RPO, docs/*/disaster-recovery.md).
+# restic deduplicates, so each run only uploads what changed in the dump.
+schedule: "0 */6 * * *"
+concurrencyPolicy: Forbid
+successfulJobsHistoryLimit: 3
+failedJobsHistoryLimit: 3
+backoffLimit: 2
+activeDeadlineSeconds: 3600
+
+db:
+  port: 5432
+
+# S3-compatible endpoint holding the restic repository. None of this is
+# secret — the access keys and RESTIC_PASSWORD are (see secret.create below).
+# repository = s3:<endpoint>/<bucket>
+s3:
+  endpoint: ""
+  bucket: ""
+  region: ""
+
+retention:
+  # The last 8 runs (2 days at one run every 6 h), then one per day / week / month.
+  keepHourly: 8
+  keepDaily: 7
+  keepWeekly: 4
+  keepMonthly: 6
+
+# Secret <release>-backup-secret: AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY,
+# RESTIC_PASSWORD. Same model as the app-secrets / database-secret Secrets:
+# create: true  -> built from `env` below (throwaway local cluster only)
+# create: false -> provided by a SealedSecret (scripts/seal-secrets.sh)
+secretName: ""
+secret:
+  create: false
+env:
+  AWS_ACCESS_KEY_ID: ""
+  AWS_SECRET_ACCESS_KEY: ""
+  # Losing this is unrecoverable: every existing backup becomes unreadable.
+  # Keep it outside the cluster too, like the sealed-secrets sealing key.
+  RESTIC_PASSWORD: ""
+  # MAIR-500 (sealing.enabled): Scaleway Key Manager API key.
+  SCW_SECRET_KEY: ""
+
+# MAIR-500: backups sealed with a key per user ("crypto-shredding"). Off by
+# default. On, the Job restores the live dump into a throwaway Postgres of its
+# own (native sidecar `scratch-db`, emptyDir), `compliance-backup seal`
+# (mairie360/Compliance_API image) moves each user's personal values (per the
+# Database inventory) into blobs encrypted with a data key of that user,
+# wrapped by the user's key in Scaleway Key Manager, and scrubs them from the
+# copy; restic then backs up the dump of the copy and the blobs as ONE snapshot
+# (directory /work: <db>.dump + users/). The live database is never touched.
+# Erasing a user destroys their key (compliance-api): their data becomes
+# unreadable in every old backup, none of which is modified. The restore Job
+# runs `compliance-backup unseal` after pg_restore: users whose key exists come
+# back, erased ones stay anonymized.
+# Needs: SCW_SECRET_KEY in <release>-backup-secret (scripts/seal-secrets.sh,
+# BACKUP_SCW_SECRET_KEY), global.compliance.keyManager.projectId, and the image
+# tags below. The inventory comes from the liquibase-migrations image of the
+# deployed schema (/gdpr/inventory.yaml, Devops/Database): use the same tag as
+# liquibase.image.tag.
+# Weekly restore test: the newest scheduled snapshot is restored into a
+# throwaway Postgres inside the pod (never the instance's database, whose
+# credentials the pod does not get), then checked: the dump loads without
+# error and public.users is not empty. With observability on, it reports
+# mairie360_restore_test_last_success_timestamp_seconds and
+# mairie360_restore_test_duration_seconds (mairie360/Infra alerts on a missed
+# test and on a restore slower than the RTO). Runs when backups are on.
+restoreTest:
+  enabled: true
+  schedule: "30 4 * * 0"   # Sundays 04:30 UTC, between two backups
+  activeDeadlineSeconds: 7200
+  scratchSize: 4Gi
+  workSize: 4Gi
+
+sealing:
+  enabled: false
+  image:
+    repository: ghcr.io/mairie360/compliance-api
+    tag: ""
+  inventoryImage:
+    repository: ghcr.io/mairie360/liquibase-migrations
+    tag: ""
+  # Size of the throwaway copy (Postgres data directory) and of the work dir.
+  scratchSize: 4Gi
+  workSize: 4Gi
+
+resources:
+  requests: { memory: "128Mi", cpu: "100m" }
+  limits: { memory: "512Mi", cpu: "500m" }
+
+# Disaster-recovery Job, off by default and never part of the normal sync:
+# no Argo CD hook annotation, so an Argo CD app with `restore.enabled: true`
+# left in its values would keep recreating it every sync. Render and apply it
+# by hand instead (see charts/backup/README.md):
+#   helm template <release> ./charts/mairie360-stack -f <instance values> \
+#     -s charts/backup/templates/restore-job.yaml \
+#     --set backup.restore.enabled=true \
+#     --set backup.restore.snapshotId=<exact-snapshot-id> \
+#     --set backup.restore.confirmDatabase=<POSTGRES_DB of the database to replace> \
+#     | kubectl --context <ctx> -n <namespace> apply -f -
+restore:
+  enabled: false
+  # MAIR-240: an exact id (`restic snapshots --host <db-name>`), never latest.
+  snapshotId: ""
+  # MAIR-240: the name of the database the Job will replace; the Job refuses to
+  # run when it is not the one it is connected to.
+  confirmDatabase: ""

@@ -1,0 +1,85 @@
+{{- /*
+MAIR-680 (audit A1): session tokens signed by core-api alone (by
+the instances of global.jwt.signing.instances, auth-api after the cut-over).
+
+Render guards on global.jwt (the APIs and BFFs charts inject the keys):
+  - publicKey is required: since JWT_SECRET was removed it is the only way
+    any service verifies a session;
+  - publicKey, when set, holds only `PUBLIC KEY` PEM blocks: a private key
+    pasted here would reach every API and BFF in clear;
+  - each block is a complete Ed25519 public key (SPKI prefix MCowBQYDK2VwAyEA,
+    32-byte key, END marker, each on its own line: PEM decoders need the
+    line breaks, so a YAML folded `>` value is refused too): a truncated
+    block or another key type would be
+    injected into every service as a key no token verifies against;
+  - signing.enabled needs publicKey: core-api (API_lib) refuses to start with
+    a JWT_PRIVATE_KEY no key of JWT_PUBLIC_KEY matches, and the other services
+    could not verify the tokens it signs;
+  - an enabled signing instance (core-api, auth-api) needs
+    signing.enabled: without JWT_SECRET its private
+    key is the only way to issue a session, so nobody could log in.
+
+The signing Secret itself is a SealedSecret of secrets.yaml
+(scripts/seal-secrets.sh). Only the throwaway local cluster
+(secrets.create=true) gets it from secrets.jwtPrivateKey.
+*/ -}}
+{{- $jwt := .Values.global.jwt | default dict }}
+{{- $public := $jwt.publicKey | default "" | trim }}
+{{- $signing := ($jwt.signing | default dict) }}
+{{- $services := 0 }}
+{{- range $group := list .Values.APIs .Values.BFFs }}
+{{- if ($group | default dict).enabled }}
+{{- range $name, $cfg := ($group.instances | default dict) }}
+{{- if ($cfg | default dict).enabled }}{{- $services = add1 $services }}{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and (not $public) (gt $services 0) }}
+{{- fail "global.jwt.publicKey is required: JWT_SECRET is gone, every API and BFF verifies the session tokens with it (MAIR-680). Paste the public key printed by scripts/seal-secrets.sh" }}
+{{- end }}
+{{- if $public }}
+{{- if contains "PRIVATE KEY" $public }}
+{{- fail "global.jwt.publicKey holds a PRIVATE KEY: it is injected in clear into every API and BFF. Put the public half there (openssl pkey -pubout), the private key only in the sealed signing Secret (MAIR-680)" }}
+{{- end }}
+{{- if not (regexMatch "^-----BEGIN PUBLIC KEY-----" $public) }}
+{{- fail "global.jwt.publicKey must be PEM `-----BEGIN PUBLIC KEY-----` block(s), as printed by scripts/seal-secrets.sh (MAIR-680)" }}
+{{- end }}
+{{- if not (regexMatch "^(-----BEGIN PUBLIC KEY-----\\r?\\nMCowBQYDK2VwAyEA[A-Za-z0-9+/]{43}=\\r?\\n-----END PUBLIC KEY-----\\s*)+$" $public) }}
+{{- fail "global.jwt.publicKey must hold complete Ed25519 `PUBLIC KEY` blocks (BEGIN line, one MCowBQYDK2VwAyEA… line, END line), as printed by scripts/seal-secrets.sh (MAIR-680)" }}
+{{- end }}
+{{- end }}
+{{- $apis := .Values.APIs | default dict }}
+{{- /* Same rule for every instance of global.jwt.signing.instances
+     (core-api, then auth-api in the merged platform). */}}
+{{- range $signer := ($signing.instances | default (list "core-api")) }}
+{{- $cfg := (($apis.instances | default dict) | dig $signer dict) | default dict }}
+{{- if and $apis.enabled $cfg.enabled (not $signing.enabled) }}
+{{- fail (printf "global.jwt.signing.enabled must be true while %s is enabled: JWT_SECRET is gone, its private key is the only way to issue a session. Seal the key pair with scripts/seal-secrets.sh" $signer) }}
+{{- end }}
+{{- end }}
+{{- if $signing.enabled }}
+{{- $services := 0 }}
+{{- range $group := list .Values.APIs .Values.BFFs }}
+{{- if ($group | default dict).enabled }}
+{{- range $name, $cfg := ($group.instances | default dict) }}
+{{- if ($cfg | default dict).enabled }}{{- $services = add1 $services }}{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if and (not $public) (gt $services 0) }}
+{{- fail "global.jwt.signing.enabled needs global.jwt.publicKey: every API and BFF must be able to verify what core-api signs (MAIR-680). Paste the public key printed by scripts/seal-secrets.sh" }}
+{{- end }}
+{{- if .Values.secrets.create }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ printf "%s-jwt-signing-secret" .Release.Name }}
+  labels:
+    {{- include "mairie360.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+type: Opaque
+stringData:
+  JWT_PRIVATE_KEY: {{ required "secrets.jwtPrivateKey is required with secrets.create=true and global.jwt.signing.enabled" .Values.secrets.jwtPrivateKey | quote }}
+{{- end }}
+{{- end }}

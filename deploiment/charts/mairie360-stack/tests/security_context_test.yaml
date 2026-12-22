@@ -1,0 +1,165 @@
+suite: security context (MAIR-229)
+# Every API, BFF and front Deployment runs as a fixed non-root uid/gid, with
+# a read-only root filesystem, no privilege escalation, no capability, the
+# RuntimeDefault seccomp profile and no ServiceAccount token. The asserts
+# apply to every Deployment the template renders (one per enabled instance).
+values:
+  - fixtures/legacy-platform-values.yaml
+tests:
+  - it: APIs run as distroless nonroot (65532) with a read-only root filesystem
+    templates: [charts/APIs/templates/deployment.yaml]
+    asserts:
+      - isKind: { of: Deployment }
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile: { type: RuntimeDefault }
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts
+          value:
+            - { name: tmp, mountPath: /tmp }
+      - equal:
+          path: spec.template.spec.volumes
+          value:
+            - { name: tmp, emptyDir: { sizeLimit: 64Mi } }
+
+  - it: BFFs run as the node user (1000) with a writable /tmp only
+    templates: [charts/BFFs/templates/deployment.yaml]
+    # The Node BFFs; the Rust single BFF of MAIR-1240 runs as 10001
+    # (mair_1240_merged_platform_test.yaml).
+    set:
+      BFFs.instances.mairie360-bff.enabled: false
+    asserts:
+      - isKind: { of: Deployment }
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            seccompProfile: { type: RuntimeDefault }
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts
+          value:
+            - { name: tmp, mountPath: /tmp }
+      - equal:
+          path: spec.template.spec.volumes
+          value:
+            - { name: tmp, emptyDir: { sizeLimit: 64Mi } }
+
+  - it: fronts run as nextjs (1001) with writable /tmp and .next/cache
+    templates: [charts/Fronts/templates/deployment.yaml]
+    asserts:
+      - isKind: { of: Deployment }
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            runAsUser: 1001
+            runAsGroup: 1001
+            seccompProfile: { type: RuntimeDefault }
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities: { drop: ["ALL"] }
+            seccompProfile: { type: RuntimeDefault }
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts
+          value:
+            - { name: tmp, mountPath: /tmp }
+            - { name: next-cache, mountPath: /app/.next/cache }
+      - equal:
+          path: spec.template.spec.volumes
+          value:
+            - { name: tmp, emptyDir: { sizeLimit: 64Mi } }
+            - { name: next-cache, emptyDir: { sizeLimit: 256Mi } }
+
+  - it: no instance can opt back into root through the defaults
+    templates:
+      - charts/APIs/templates/deployment.yaml
+      - charts/BFFs/templates/deployment.yaml
+      - charts/Fronts/templates/deployment.yaml
+    asserts:
+      - notEqual:
+          path: spec.template.spec.securityContext.runAsUser
+          value: 0
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsNonRoot
+          value: true
+
+  - it: an empty writableDirs list renders no volume at all
+    templates: [charts/APIs/templates/deployment.yaml]
+    set:
+      APIs.writableDirs: []
+    asserts:
+      - notExists:
+          path: spec.template.spec.volumes
+      - notExists:
+          path: spec.template.spec.containers[0].volumeMounts
+
+  - it: "MAIR-414: the Liquibase Job runs as liquibase (1001), read-only, no token"
+    templates: [charts/liquibase/templates/job.yaml]
+    asserts:
+      - equal: { path: "spec.template.spec.securityContext.runAsUser", value: 1001 }
+      - equal: { path: "spec.template.spec.securityContext.runAsNonRoot", value: true }
+      - equal: { path: "spec.template.spec.automountServiceAccountToken", value: false }
+      - equal: { path: "spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem", value: true }
+      - equal: { path: "spec.template.spec.initContainers[0].securityContext.readOnlyRootFilesystem", value: true }
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: { name: LIQUIBASE_ANALYTICS_ENABLED, value: "false" }
+
+  - it: "MAIR-414: the retention CronJob runs as postgres (70), read-only"
+    templates: [charts/retention/templates/cronjob.yaml]
+    asserts:
+      - equal: { path: "spec.jobTemplate.spec.template.spec.securityContext.runAsUser", value: 70 }
+      - equal: { path: "spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem", value: true }
+
+  - it: "MAIR-414: the chown initContainer keeps only CHOWN and DAC_READ_SEARCH"
+    templates: [charts/database/templates/statefulset.yaml]
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[0].securityContext.capabilities
+          value: { drop: ["ALL"], add: ["CHOWN", "DAC_READ_SEARCH"] }
+      - equal: { path: "spec.template.spec.initContainers[0].securityContext.readOnlyRootFilesystem", value: true }
+
+  - it: "MAIR-1430: the Postgres StatefulSet mounts no ServiceAccount token"
+    templates: [charts/database/templates/statefulset.yaml]
+    asserts:
+      - equal: { path: "spec.template.spec.automountServiceAccountToken", value: false }
+
+  - it: "MAIR-1430: the Redis Deployment mounts no ServiceAccount token"
+    templates: [charts/redis/templates/deployment.yaml]
+    asserts:
+      - equal: { path: "spec.template.spec.automountServiceAccountToken", value: false }

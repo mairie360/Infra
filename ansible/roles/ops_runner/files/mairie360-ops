@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# Installed by Ansible (role ops_runner, MAIR-803) — do not edit on the machine.
+#
+#   sudo mairie360-ops <secrets|verify> <org> <env> [<ref>]
+#   sudo mairie360-ops site <org> <env|group> <phase> [<ref>]
+#
+# The only command the runner user (gh-ops) may run as root. It runs a playbook of the ansible/
+# folder of mairie360/Infra from a root-owned clone: a job chooses WHICH operation runs and on
+# which machines, never the code. <ref> is `main` (default) or an infra-vX.Y.Z tag that is on
+# main (MAIR-1371): a release runs the version it promotes. Nothing else is accepted.
+#   secrets  seals the instance secrets and leaves secrets.yaml in OUT_DIR for the job;
+#   verify   runs verify.yml on the group's Argo CD machine and the instance;
+#   site     runs ONE phase of site.yml (MAIR-1407, MAIR-1408), from this closed list:
+#              <env>   phase3
+#              group   phase1, phase1b, phase2, phase5, phase7 (every machine of the group)
+#            phase6 reinstalls this very runner and phase8 is another machine: workstation only.
+#            phase4 is the action `secrets`.
+# The Scaleway key comes from the SCW_* variables kept by sudo (sudoers);
+# no scw CLI profile is read.
+set -euo pipefail
+umask 077
+
+# sudo resets the environment: MAIRIE360_OPS_CONFIG only reaches this script
+# outside sudo (tests).
+config=${MAIRIE360_OPS_CONFIG:-/etc/mairie360-ops/ops.env}
+# shellcheck source=/dev/null
+. "$config"
+: "${OPS_ORG:?}" "${OPS_ENVS:?}" "${OPS_INFRA_REPO:?}"
+: "${OPS_WORK_DIR:?}" "${OPS_OUT_DIR:?}" "${OPS_OUT_GROUP:?}" "${OPS_BRANCH:=main}" "${OPS_OUT_OWNER:=root}"
+: "${OPS_SITE_VARS:=/etc/mairie360-ops/site-vars.yml}" "${OPS_SYSTEMD_RUN:=systemd-run}"
+
+usage() {
+  echo "usage: $0 <secrets|verify> <org> <env> [<ref>]" >&2
+  echo "       $0 site <org> <env|group> <phase> [<ref>]" >&2
+  exit 2
+}
+[ $# -ge 3 ] || usage
+action=$1
+org=$2
+env=$3
+phase=
+case "$action" in
+  secrets | verify) [ $# -le 4 ] || usage; ref=${4:-$OPS_BRANCH} ;;
+  site) { [ $# -ge 4 ] && [ $# -le 5 ]; } || usage; phase=$4; ref=${5:-$OPS_BRANCH} ;;
+  *) usage ;;
+esac
+for value in "$org" "$env"; do
+  [[ "$value" =~ ^[a-z0-9][a-z0-9-]*$ ]] || usage
+done
+# This machine only holds its own group's instances.
+[ "$org" = "$OPS_ORG" ] || { echo "unknown group '$org' (this machine: $OPS_ORG)" >&2; exit 2; }
+case "$action/$env/$phase" in
+  site/group/phase1 | site/group/phase1b | site/group/phase2 | site/group/phase5 | site/group/phase7) ;;
+  site/group/*) echo "phase '$phase' cannot run on the group from the CI" >&2; exit 2 ;;
+  site/*/phase3 | secrets/* | verify/*)
+    case " $OPS_ENVS " in
+      *" $env "*) ;;
+      *) echo "unknown environment '$env' (group $OPS_ORG: $OPS_ENVS)" >&2; exit 2 ;;
+    esac ;;
+  *) echo "phase '$phase' cannot run on one instance from the CI" >&2; exit 2 ;;
+esac
+[[ "$ref" == "$OPS_BRANCH" || "$ref" =~ ^infra-v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+  || { echo "refused ref '$ref': $OPS_BRANCH or an infra-vX.Y.Z tag" >&2; exit 2; }
+
+install -d -m 0700 "$OPS_WORK_DIR"
+# One operation at a time on the machine.
+exec 9>"$OPS_WORK_DIR/lock"
+flock 9
+
+repo="$OPS_WORK_DIR/infra"
+if [ ! -d "$repo/.git" ]; then
+  rm -rf "$repo"
+  git clone --quiet --branch "$OPS_BRANCH" "$OPS_INFRA_REPO" "$repo"
+fi
+# A tag deleted or moved on the remote must not survive here.
+git -C "$repo" fetch --quiet --force --prune origin "+refs/heads/$OPS_BRANCH:refs/remotes/origin/$OPS_BRANCH" "+refs/tags/*:refs/tags/*"
+if [ "$ref" = "$OPS_BRANCH" ]; then
+  commit=$(git -C "$repo" rev-parse "refs/remotes/origin/$OPS_BRANCH")
+else
+  commit=$(git -C "$repo" rev-parse --verify --quiet "refs/tags/$ref^{commit}") \
+    || { echo "tag $ref does not exist" >&2; exit 1; }
+  # Anyone who can push a tag could otherwise run any commit as root here.
+  git -C "$repo" merge-base --is-ancestor "$commit" "refs/remotes/origin/$OPS_BRANCH" \
+    || { echo "tag $ref is not on $OPS_BRANCH" >&2; exit 1; }
+fi
+git -C "$repo" reset --quiet --hard "$commit"
+git -C "$repo" clean -qffdx
+echo "mairie360/Infra at $commit ($ref)"
+
+ansible="$repo/ansible"
+inventory="$ansible/inventory/ci-$org.yml"
+[ -f "$inventory" ] || { echo "no CI inventory $inventory at $ref" >&2; exit 1; }
+
+export ANSIBLE_CONFIG="$ansible/ansible.cfg"
+export ANSIBLE_FORCE_COLOR=1
+[ -z "${OPS_VENV:-}" ] || export PATH="$OPS_VENV/bin:$PATH"
+[ -z "${OPS_COLLECTIONS:-}" ] || export ANSIBLE_COLLECTIONS_PATH="$OPS_COLLECTIONS"
+# Never a CLI profile of root: only the key the job passed.
+export SCW_CONFIG_PATH="$OPS_WORK_DIR/no-scw-config.yaml"
+unset SCW_PROFILE
+
+host="$org-$env"
+group=${org//-/_}
+cd "$ansible"
+common=(-i "$inventory" -e secrets_prompt=false -e "infra_checkout_version=$ref")
+case "$action" in
+  secrets)
+    handoff="$OPS_WORK_DIR/sealed"
+    rm -rf "$handoff"
+    install -d -m 0700 "$handoff"
+    ansible-playbook "${common[@]}" playbooks/secrets.yml --limit "$host" \
+      -e "sealed_secrets_dest=$handoff/secrets.yaml" \
+      -e "legacy_backup_dir=$OPS_WORK_DIR/no-legacy-backup"
+    out="$OPS_OUT_DIR/$host"
+    install -d -o "$OPS_OUT_OWNER" -g "$OPS_OUT_GROUP" -m 0750 "$OPS_OUT_DIR"
+    rm -rf "$out"
+    install -d -o "$OPS_OUT_OWNER" -g "$OPS_OUT_GROUP" -m 0750 "$out"
+    install -o "$OPS_OUT_OWNER" -g "$OPS_OUT_GROUP" -m 0640 "$handoff/secrets.yaml" "$out/secrets.yaml"
+    echo "sealed secrets: $out/secrets.yaml (envs/$env/secrets.yaml of mairie360/App_versions)"
+    ;;
+  verify)
+    ansible-playbook "${common[@]}" playbooks/verify.yml --limit "${group}_argocd:$host"
+    ;;
+  site)
+    if [ "$env" = group ]; then limit="${group}_argocd:${group}_instances"; else limit="${group}_argocd:$host"; fi
+    command=(ansible-playbook "${common[@]}" playbooks/site.yml --diff --limit "$limit" --tags "$phase")
+    # Addresses kept out of the public repository (public endpoint of the hub, phase1b).
+    [ ! -f "$OPS_SITE_VARS" ] || command+=(-e "@$OPS_SITE_VARS")
+    # A transient unit of its own (MAIR-1408): the phases write sysctls and /etc/gh-runner,
+    # which the sandbox of gh-ops.service forbids and must keep forbidding to the jobs. It also
+    # goes on when the job or the runner dies (network restart of phase1b, cancelled run), so
+    # a machine is never left half configured. The output goes through a file for the same
+    # reason: a broken pipe would kill the playbook. No Scaleway key: these phases read none,
+    # and `systemctl show` would print it.
+    log="$OPS_WORK_DIR/site-$env-$phase.log"
+    : >"$log"
+    tail -n +1 -F "$log" 2>/dev/null &
+    tail_pid=$!
+    # A previous run whose job died may still be going: never two on the machine.
+    unit=mairie360-ops-site
+    code=0
+    "$OPS_SYSTEMD_RUN" --quiet --collect --wait --unit="$unit" \
+      -p WorkingDirectory="$ansible" -p "StandardOutput=append:$log" -p "StandardError=append:$log" \
+      -p TimeoutStopSec=600 \
+      --setenv=HOME=/root --setenv="PATH=$PATH" --setenv="ANSIBLE_CONFIG=$ANSIBLE_CONFIG" --setenv=ANSIBLE_FORCE_COLOR=1 \
+      --setenv="ANSIBLE_COLLECTIONS_PATH=${ANSIBLE_COLLECTIONS_PATH:-}" \
+      "${command[@]}" 9>&- || code=$?
+    sleep 1
+    kill "$tail_pid" 2>/dev/null || true
+    [ "$code" -eq 0 ] || echo "$phase failed ($code). Same phase from a workstation: ansible/README.md, « When a group phase fails »" >&2
+    exit "$code"
+    ;;
+esac

@@ -1,0 +1,39 @@
+name: Release tree
+description: >-
+  Checks App_versions out in app_versions/ and rebuilds in release-tree/ the deploiment/ tree the
+  environment runs now (commit `current`) and after the release (commit `promoted`), from the
+  artifact release-plan of the run (scripts/release_plan.py, scripts/release_tree.py). The calling
+  job checked this repository out with its whole history.
+inputs:
+  env:
+    description: staging or prod
+    required: true
+outputs:
+  current:
+    description: Commit of release-tree/ with what runs now
+    value: ${{ steps.tree.outputs.current }}
+  promoted:
+    description: Commit of release-tree/ with the release (checked out)
+    value: ${{ steps.tree.outputs.promoted }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: ${{ github.repository_owner }}/App_versions
+        ref: main
+        fetch-depth: 0
+        path: app_versions
+        persist-credentials: false
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: release-plan
+        path: release-plan
+    - name: Rebuild the tree
+      id: tree
+      shell: bash
+      env:
+        ENV_NAME: ${{ inputs.env }}
+      run: |
+        ./scripts/release_tree.py --env "$ENV_NAME" --out release-tree --versions-repo app_versions \
+          --before release-plan/before.yaml --after release-plan/after.yaml | tee -a "$GITHUB_OUTPUT"

@@ -1,0 +1,85 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "redis.fullname" . }}
+  labels:
+    {{- include "redis.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+data:
+  redis.conf: |
+    maxmemory {{ .Values.config.maxmemory }}
+    maxmemory-policy {{ .Values.config.maxmemoryPolicy }}
+    aclfile /acl/users.acl
+    dir /data
+    {{- if not .Values.persistence.enabled }}
+    save ""
+    {{- end }}
+    {{- if or .Values.persistence.enabled .Values.config.appendonly }}
+    appendonly yes
+    {{- else }}
+    appendonly no
+    {{- end }}
+  # Writes /acl/users.acl at start from the container's env vars: only the
+  # variable NAMES are templated here, never a password (the values come from
+  # secretKeyRef, see deployment.yaml). The `default` account is disabled;
+  # `admin` is for the probes and `helm test`. The API roles also get the
+  # shared revocation list (MAIR-264, values `revokedTokens`): read-write for
+  # its writers, read-only (`%R~`) for the other APIs, nothing for the BFFs.
+  # Every API role also reads and writes the session states (values
+  # `sessionStates`): Core publishes them, the APIs cache them (SET NX).
+  # The roles of `pubSubRoles` also publish/subscribe on `&<role>:*` (MAIR-394).
+  # A BFF account whose optional password is unset is written `off` (MAIR-531):
+  # `on` with an empty `>` would be a login with an empty password.
+  entrypoint.sh: |
+    #!/bin/sh
+    set -eu
+    umask 077
+    {
+      echo "user default off resetkeys resetchannels -@all"
+      echo "user admin on >$REDIS_PASSWORD ~* &* allcommands"
+      {{- $apis := include "mairie360.declared" (((($.Values.global | default dict).apis | default dict).instances) | default dict) | fromJson }}
+      {{- $revoked := $.Values.revokedTokens | default dict }}
+      {{- $sessions := $.Values.sessionStates | default dict }}
+      {{- $compliance := (($.Values.global | default dict).compliance | default dict) }}
+      {{- range $role := (include "redis.roles" . | fromYamlArray) }}
+      {{- $shared := "" }}
+      {{- $extraCommands := list }}
+      {{- if $revoked.keyPattern }}
+      {{- if has $role ($revoked.writerRoles | default list) }}
+      {{- $shared = printf " ~%s" $revoked.keyPattern }}
+      {{- else if hasKey $apis $role }}
+      {{- $shared = printf " %%R~%s" $revoked.keyPattern }}
+      {{- end }}
+      {{- end }}
+      {{- /* MAIR-498: compliance-api may read every key (its long-TTL scan
+           only runs SCAN + TTL and never reads a value) and writes only its
+           own keys and the users' keys it erases. */}}
+      {{- if and $compliance.enabled (eq $role "compliance-api") }}
+      {{- $shared = " %R~*" }}
+      {{- range (($compliance.redis | default dict).erasurePatterns | default list) }}
+      {{- $shared = printf "%s ~%s" $shared (. | replace "{user_id}" "*") }}
+      {{- end }}
+      {{- $extraCommands = ($compliance.redis | default dict).extraCommands | default list }}
+      {{- end }}
+      {{- if and $sessions.keyPattern (or (hasKey $apis $role) (eq $role "compliance-api")) }}
+      {{- $shared = printf "%s ~%s" $shared $sessions.keyPattern }}
+      {{- end }}
+      {{- $pubSub := has $role ($.Values.pubSubRoles | default list) }}
+      {{- $prefix := include "redis.keyPrefix" (dict "root" $ "role" $role) }}
+      {{- $acl := printf "~%s:*%s resetchannels%s -@all" $prefix $shared (ternary (printf " &%s:*" $prefix) "" $pubSub) }}
+      {{- range $.Values.aclCommands }}{{ $acl = printf "%s +%s" $acl . }}{{ end }}
+      {{- range $extraCommands }}{{ if not (has . $.Values.aclCommands) }}{{ $acl = printf "%s +%s" $acl . }}{{ end }}{{ end }}
+      {{- if $pubSub }}{{ $acl = printf "%s +publish +subscribe" $acl }}{{ end }}
+      {{- if has $role (include "redis.optionalRoles" $ | fromYamlArray) }}
+      if [ -n "${{ "{" }}{{ include "redis.roleEnvVar" $role }}:-{{ "}" }}" ]; then
+        echo "user {{ $role }} on >${{ include "redis.roleEnvVar" $role }} {{ $acl }}"
+      else
+        echo "user {{ $role }} off resetpass {{ $acl }}"
+      fi
+      {{- else }}
+      echo "user {{ $role }} on >${{ include "redis.roleEnvVar" $role }} {{ $acl }}"
+      {{- end }}
+      {{- end }}
+    } > /acl/users.acl
+    exec redis-server /etc/redis/redis.conf

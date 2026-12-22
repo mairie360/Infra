@@ -1,41 +1,43 @@
 # CLAUDE.md
 
-Terraform for the Scaleway resources of Mairie 360 (`mairie360/Infra`, epic MAIR-613). Read
-`README.md` first; the agreed design: machines are **imported** (`import`
-blocks, `prevent_destroy`, image changes ignored), never recreated; buckets are
-rebuilt from scratch; secrets are created here and filled by `mairie360/ansible`.
+Start with `README.md`, then the `CLAUDE.md` of the folder you work in (`terraform/`, `ansible/`,
+`deploiment/`). Those were written when each was its own repository: where one says
+`mairie360/ansible` or `mairie360/Deploiment`, `Promote`, or "the `staging` / `prod` branch", this
+file wins.
 
-- Machines (`modules/machine`, MAIR-637) are adopted through `imported_machines` +
-  `orgs/<org>/imports.tf`; check every plan touching them shows no replacement.
-- Every bucket of the project has a bucket policy in `iam/buckets.tf` (MAIR-619): a new
-  bucket without one is readable by every bucket key. Names come from `modules/naming`.
-- Roots: `bootstrap/` (state bucket) and `iam/` (CI applications), both applied from a
-  workstation only; `orgs/<org>/` (one per group), planned on PRs and applied by
-  `.github/workflows/apply.yml` after approval (MAIR-803). Modules
-  under `modules/`. The provider is pinned in the roots (`versions.tf` +
-  committed `.terraform.lock.hcl`, several platforms), not in modules.
-- Never run `apply` (local or the Apply workflow) without the user's go-ahead; `plan` is fine.
-  Use `scripts/tf.sh <root> <cmd>` (sets the S3 backend credentials).
-- CI keys stay least-privilege (`iam/tests/`): no IAM, no `*Delete`, no `*FullAccess` (one exception: `ObservabilityFullAccess` on the apply key,
-  Cockpit has no finer write set, MAIR-620), the plan
-  key read-only; a new resource type in `orgs/` may need a new permission set in `iam/`.
-  The attack campaign keys (`iam/campaigns.tf`, MAIR-1187) are the other exception: full
-  Instances / Block Storage on the `mairie360-attack` project only (never the platform's), the
-  state bucket limited to `attack-source.tfstate` by its policy.
-- Every resource sets `lifecycle { prevent_destroy = true }`
-  (`tests/check_prevent_destroy.py`); secrets also set `protected = true`. One named
-  exemption (`EXEMPT` in the check): the server of `attack-source/`, the disposable source of
-  the external attack campaigns (MAIR-1185), created with `enabled = true` for a window and
-  destroyed with `enabled = false`, from a workstation or by the monthly spoofed e-mail test
-  (`spoof-test.yml`, MAIR-1187). Its reserved IP and security group stay protected.
-- `mairie360-eip.fr` is managed here (`dns_zone`, MAIR-1187): a record missing from
-  `extra_records` disappears at the next apply once the name servers point to Scaleway. A
-  DMARC record must enforce quarantine/reject with `rua` (validation).
-- The vault secret names and the `/<org>/<env>` path are a contract with role
-  `k8s_instance_secrets` of `ansible` (`vault_entries`, `vault_path`).
-- CI: `.github/workflows/cicd.yml` calls `terraform_cicd.yml` of `mairie360/CICD` pinned by
-  tag (`cicd_version` = same tag); new roots go in its `roots` input.
-- Every change ships a `terraform test` (`<root>/tests/*.tftest.hcl`,
-  `mock_provider "scaleway"`).
-- Commits: Conventional Commits, English; Jira ↔ GitHub flow of the root
-  `CLAUDE.md`.
+## What the merge changed (epic MAIR-1367)
+
+- **No environment branch.** `main` feeds dev. Staging and prod read this repository at the
+  `infra-vX.Y.Z` tag named by `envs/<env>/versions.yaml` of `mairie360/App_versions`, which also
+  holds the version of each service and the sealed `secrets.yaml`.
+- **Releases** (`.github/workflows/release.yml`): `scripts/release_plan.py` decides and refuses,
+  `scripts/release_tree.py` rebuilds the tree an environment runs so that the gates of
+  `deploiment/scripts` (recette, RGAA, sealed secrets, image tags) run on it unmodified,
+  `scripts/versions-commit.sh` writes. `hotfix.yml` changes one service of prod.
+  Infrastructure is fixed forward: an older tag, or a plan that deletes, is refused.
+- **Terraform**: `orgs/mairie360` (the group, applied by hand) and `orgs/mairie360/envs/<env>`
+  (applied by releases). `terraform/docs/state-split.md`.
+- **Operations** (`ops.yml` → `ansible/roles/ops_runner/files/mairie360-ops`): the wrapper is
+  the security boundary, root on the Argo CD machine. It accepts closed lists of actions and phases,
+  and `main` or an `infra-v*` tag of it. A new phase goes in the wrapper, `ops.yml` and
+  `PER_ENV` / `GROUP` of `release_plan.py` (tests compare them).
+- **Until the last environment is cut over** (`app_versions_envs` of
+  `ansible/inventory/group_vars/all.yml`), the others still follow the former repository.
+
+## Traps
+
+- A called workflow gets its **environment secrets empty** unless its caller names them (never
+  `inherit`, MAIR-681); a caller granting fewer permissions than the called workflow asks for is a
+  startup failure without a message. `tests/test_changed_components.py` checks both.
+- The concurrency group of a workflow must differ from those of the workflows it calls (deadlock).
+- GitHub creates a missing environment without protection: create it, with its reviewers, first.
+- `inventory/ci-<org>.yml` must keep `ansible_host` = `wg_ip` on the Argo CD machine: the roles open
+  public SSH on any machine reached at another address.
+- Public repository: `terraform` output goes through `terraform/scripts/mask-addresses.sh`.
+- Never run `terraform apply` or a playbook against the real machines without being asked to.
+
+## Conventions
+
+English everywhere, conventional commits (they version `infra-v*`: `feat`, `fix`, `refactor`,
+`chore(deps)` release), one ticket per commit subject. Tests of the repository in `tests/`, of each
+component in its folder. Every pull request requests a review from the team (`.github/CODEOWNERS`).

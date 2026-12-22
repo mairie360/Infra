@@ -1,0 +1,158 @@
+# terraform apply of one root (MAIR-803, MAIR-1410), from `main` only: started by hand, or called
+# by release.yml (staging, prod) and release-dev.yml (dev) on the infra-v* tag they promote.
+#
+#   1. `plan` (environment infra-plan, read-only key) saves the plan, refuses it when it deletes
+#      or replaces a resource, and shows it in the job summary;
+#   2. `apply` (environment infra-apply: required reviewers, deployment branch `main`)
+#      waits for a reviewer who has read that plan, then applies exactly that plan.
+# The root of the group (orgs/mairie360) is only ever applied by hand.
+# Key of infra-apply: IAM application mairie360-ci-terraform-apply (terraform/iam/), which can
+# write the state (and release its lock) and create/update secrets, never delete nor
+# touch IAM. The apply takes the state lock (use_lockfile), so a local apply cannot run
+# at the same time; the concurrency group keeps one CI apply at a time per root. The plans run
+# with -lock=false: their key is read-only and cannot write the lock.
+name: Terraform apply
+
+on:
+  workflow_dispatch:
+    inputs:
+      root:
+        description: Terraform root to apply
+        type: choice
+        options: [orgs/mairie360, orgs/mairie360/envs/dev, orgs/mairie360/envs/staging, orgs/mairie360/envs/prod]
+      alert_rules:
+        description: Push the alert rules of the root after the apply (MAIR-621), even without Terraform change
+        type: boolean
+        default: true
+  workflow_call:
+    inputs:
+      root:
+        type: string
+        required: true
+      ref:
+        description: infra-vX.Y.Z tag whose code is applied
+        type: string
+        required: true
+      alert_rules:
+        type: boolean
+        default: true
+    secrets:
+      SCW_ACCESS_KEY:
+        required: false
+      SCW_SECRET_KEY:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terraform-apply-${{ inputs.root }}
+  cancel-in-progress: false
+
+env:
+  ROOT: ${{ inputs.root }}
+  TF_IN_AUTOMATION: "1"
+
+defaults:
+  run:
+    working-directory: terraform
+
+jobs:
+  plan:
+    name: Plan ${{ inputs.root }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: infra-plan
+    env:
+      SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+      SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+      SCW_DEFAULT_PROJECT_ID: ${{ vars.SCW_DEFAULT_PROJECT_ID }}
+      SCW_DEFAULT_ORGANIZATION_ID: ${{ vars.SCW_DEFAULT_ORGANIZATION_ID }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.SCW_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCW_SECRET_KEY }}
+    outputs:
+      changes: ${{ steps.plan.outputs.changes }}
+      artifact: ${{ steps.name.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - id: name
+        run: echo "artifact=tfplan-${ROOT//\//-}" >> "$GITHUB_OUTPUT"
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.1
+          terraform_wrapper: false
+
+      - name: terraform plan
+        id: plan
+        run: |
+          set -o pipefail
+          code=0
+          scripts/tf.sh "$ROOT" plan -input=false -lock=false -no-color -detailed-exitcode -out=tfplan \
+            2>&1 | scripts/mask-addresses.sh | tee plan.txt || code=$?
+          [ "$code" -eq 0 ] || [ "$code" -eq 2 ]
+          echo "changes=$([ "$code" -eq 2 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          scripts/plan-comment.sh "$ROOT" plan.txt "$code" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: The plan deletes nothing
+        if: steps.plan.outputs.changes == 'true'
+        run: |
+          set -o pipefail
+          scripts/tf.sh "$ROOT" show -json tfplan | scripts/check-plan.py
+
+      # The plan holds no secret value (the secrets are created without versions).
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.plan.outputs.changes == 'true'
+        with:
+          name: ${{ steps.name.outputs.artifact }}
+          path: terraform/${{ inputs.root }}/tfplan
+          # Covers a late approval (GitHub environments wait up to 30 days); the plan holds no secret.
+          retention-days: 30
+          if-no-files-found: error
+
+  apply:
+    name: Apply ${{ inputs.root }}
+    needs: plan
+    if: github.ref == 'refs/heads/main' && (needs.plan.outputs.changes == 'true' || inputs.alert_rules)
+    runs-on: ubuntu-latest
+    environment: infra-apply
+    env:
+      SCW_ACCESS_KEY: ${{ secrets.SCW_ACCESS_KEY }}
+      SCW_SECRET_KEY: ${{ secrets.SCW_SECRET_KEY }}
+      SCW_DEFAULT_PROJECT_ID: ${{ vars.SCW_DEFAULT_PROJECT_ID }}
+      SCW_DEFAULT_ORGANIZATION_ID: ${{ vars.SCW_DEFAULT_ORGANIZATION_ID }}
+      AWS_ACCESS_KEY_ID: ${{ secrets.SCW_ACCESS_KEY }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.SCW_SECRET_KEY }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: 1.17.1
+          terraform_wrapper: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.plan.outputs.changes == 'true'
+        with:
+          name: ${{ needs.plan.outputs.artifact }}
+          path: terraform/${{ inputs.root }}
+
+      # A saved plan refuses to apply when the state moved since it was made.
+      - name: terraform apply of the reviewed plan
+        if: needs.plan.outputs.changes == 'true'
+        run: |
+          set -o pipefail
+          scripts/tf.sh "$ROOT" apply -input=false -no-color tfplan 2>&1 | scripts/mask-addresses.sh
+
+      # MAIR-621/622: the Cockpit rulers take the rules of alerts/ (the reviewer
+      # approved them with the run). Needs the outputs of the applied state.
+      - name: Push the alert rules
+        if: inputs.alert_rules
+        run: scripts/push-alert-rules.sh "$ROOT"

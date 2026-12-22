@@ -1,0 +1,69 @@
+# Traefik: the ingress controller replacing ingress-nginx (MAIR-260,
+# docs/adr/0001-replace-ingress-nginx.md), one per INSTANCE machine that has
+# been switched to it.
+#
+# Only one controller per machine: both publish a LoadBalancer Service on
+# 80/443, and k3s ServiceLB cannot bind the same host port twice. The
+# machine's controller is chosen by the Argo CD cluster label
+# `mairie360.fr/ingress` (ansible var `ingress_controller`, role
+# k8s_instance_link): this AppSet takes `traefik`; since MAIR-1465 (every
+# machine on Traefik, ingress-nginx-appset.yaml removed) any other label gets
+# no controller. The instance values must say the same
+# (`global.ingressController`).
+#
+# Version and values live in the wrapper chart bootstrap/addons/traefik, read
+# at the machine's own revision (MAIR-346).
+#
+# k3s's bundled Traefik stays disabled (ansible role k8s_node): its version
+# would follow the k3s release instead of being pinned here.
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: traefik
+  namespace: argocd
+spec:
+  goTemplate: true
+  goTemplateOptions: ["missingkey=error"]
+  # MAIR-710, MAIR-1372: like the other add-ons, Traefik survives its Application. It used to be
+  # deleted with it, to free ports 80/443 when a machine switched controller; ingress-nginx is
+  # gone (MAIR-1465), and a missing versions.yaml must not take the ingress of an instance down.
+  syncPolicy:
+    preserveResourcesOnDeletion: true
+  generators:
+    # See cert-manager-appset.yaml: the machine's revision is the `infra:` tag of its
+    # environment in App_versions, main for dev.
+    - matrix:
+        generators:
+          - clusters:
+              selector:
+                matchLabels:
+                  mairie360.fr/role: instance
+                matchExpressions:
+                  - key: mairie360.fr/ingress
+                    operator: In
+                    values: ["traefik"]
+          - git:
+              repoURL: https://github.com/mairie360/App_versions.git
+              revision: main
+              requeueAfterSeconds: 60
+              files:
+                - path: 'envs/{{ index .metadata.labels "mairie360.fr/env" }}/versions.yaml'
+  template:
+    metadata:
+      name: 'traefik-{{ .name }}'
+    spec:
+      project: mairie360-platform
+      source:
+        repoURL: https://github.com/mairie360/Infra.git
+        targetRevision: '{{ if eq (index .metadata.labels "mairie360.fr/env") "dev" }}main{{ else }}{{ .infra }}{{ end }}'
+        path: deploiment/bootstrap/addons/traefik
+        helm:
+          releaseName: traefik
+      destination:
+        server: '{{ .server }}'
+        namespace: traefik
+      syncPolicy:
+        automated: { prune: true, selfHeal: true }
+        # ServerSideApply: Traefik's CRDs are too large for a client-side
+        # apply's last-applied annotation.
+        syncOptions: [CreateNamespace=true, ServerSideApply=true]
